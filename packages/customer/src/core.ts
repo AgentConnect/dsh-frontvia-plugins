@@ -131,6 +131,19 @@ export type Flow = {
     amount: any;
   };
 };
+function supportsCustomerFlow(methods?: string[]) {
+  return methods?.includes("commerce.capabilities.get") || methods?.includes(ASK_METHOD);
+}
+
+function askOnly(f: Flow) {
+  const cap = f.capabilities;
+  if (!cap || f.storeId !== cap.store_id || f.connection || cap.ucp || cap.ucp_connection) return false;
+  if (cap.ucpAskOnly === true) return cap.ucpSyntheticStoreId === f.storeId;
+  // Older Common-only flows saved exactly this synthetic projection.
+  return Object.keys(cap).length === 2 && cap.methods?.length === 2 &&
+    cap.methods[0]?.method === "commerce.capabilities.get" && cap.methods[1]?.method === ASK_METHOD;
+}
+
 function pricing(f: Flow) {
   if (f.capabilities?.ucp) return f.capabilities.default_context ?? {};
   const c = f.capabilities?.default_context;
@@ -248,6 +261,7 @@ export class CustomerService {
         flowId: f.id,
         sessionId: f.sessionId,
         siteId: f.siteId,
+        ...(askOnly(f) ? { kind: "ask" } : {}),
         updatedAt: f.updatedAt,
         pending: !!f.pending,
       }))
@@ -260,7 +274,7 @@ export class CustomerService {
     if (configured) return configured;
     const site = this.pap.sites().find((s) => s.id === f.siteId);
     if (
-      site?.description?.methods.includes("commerce.capabilities.get") &&
+      site && supportsCustomerFlow(site.description?.methods) &&
       (site.service?.store_id ?? f.capabilities?.store_id) === f.storeId
     )
       return { siteId: f.siteId, storeId: f.storeId };
@@ -352,8 +366,12 @@ export class CustomerService {
     );
     const configured = this.config.sites.find(site => site.siteId === f.siteId)?.storeId ??
       this.pap.sites().find(site => site.id === f.siteId)?.service?.store_id;
-    const syntheticStore = cap.ucp_connection && f.storeId === cap.ucpSyntheticStoreId &&
-      f.capabilities?.ucp === true && !f.capabilities.ucp_connection && !f.connection;
+    const sameSyntheticId = cap.ucp_connection && f.storeId === cap.ucpSyntheticStoreId && !f.connection;
+    const syntheticStore = sameSyntheticId && f.capabilities?.ucp === true && !f.capabilities.ucp_connection;
+    // A chat can adopt its own newly discovered store, never move commerce state.
+    const upgradeAsk = sameSyntheticId && cap.ucp === true && askOnly(f) && !f.cart && !f.checkout && !f.ucpPurchase &&
+      !f.quote && !f.order && !f.orders && !f.viewedOrder && !f.operation && !f.pending && !f.intent &&
+      !f.delivery && !f.paymentQr && !Object.keys(f.commands).length;
     if (configured && configured !== cap.store_id) fail("STORE_BINDING_MISMATCH");
     if (!Array.isArray(cap.methods) || typeof cap.store_id !== "string" ||
         !/^[A-Za-z0-9_.:-]{1,128}$/.test(cap.store_id)) fail("STORE_BINDING_MISMATCH");
@@ -389,7 +407,7 @@ export class CustomerService {
       f.cart = cart;
       f.checkout = checkout;
     }
-    if (bindStore || upgradeSyntheticStore) f.storeId = cap.store_id;
+    if (bindStore || upgradeAsk || upgradeSyntheticStore) f.storeId = cap.store_id;
     if (cap.store_id !== f.storeId)
       fail("STORE_BINDING_MISMATCH");
     if (cap.ucp_connection) {
@@ -459,15 +477,15 @@ export class CustomerService {
     }
     await this.pap.prepareDomain?.(siteId,reuse);
     const site = this.pap.sites().find((s) => s.id === siteId);
-    if (consultationSite(site) && !site?.description?.methods.includes("commerce.capabilities.get"))
+    if (consultationSite(site) && !supportsCustomerFlow(site?.description?.methods))
       return this.consultation.connect(sessionId, siteId);
     return this.serial.run(`connect:${sessionId}:${siteId}`, async () => {
       const policy =
         this.config.sites.find((s) => s.siteId === siteId) ??
-        (site?.description?.methods.includes("commerce.capabilities.get")
+        (site && supportsCustomerFlow(site.description?.methods)
           ? { siteId, storeId: site.service?.store_id ?? "" }
           : fail("SITE_NOT_APPROVED"));
-      const existing = this.list(sessionId).find((f) => f.siteId === siteId),
+      const existing = this.list(sessionId).find((f) => f.siteId === siteId && f.kind !== "consultation"),
         flowId = existing?.flowId ?? randomUUID();
       return this.serial.run(flowId, async () => {
         const c = await this.pap.connect(siteId);
@@ -484,7 +502,7 @@ export class CustomerService {
               updatedAt: "",
             };
         if (f.connectionRef !== c.connectionRef) fail("IDENTITY_CHANGED");
-        await this.currentCapabilities(f, false, !existing && !policy.storeId);
+        await this.currentCapabilities(f, askOnly(f), !existing && !policy.storeId);
         const cap = f.capabilities;
         if (policy.storeId && cap.store_id !== policy.storeId)
           fail("STORE_BINDING_MISMATCH");
@@ -524,13 +542,15 @@ export class CustomerService {
             generation: selected.generation,
           };
         this.save(f);
-        return this.result(f, "connection", {
+        const data = {
           sites: this.pap.sites(),
           connection: this.pap.status(c.connectionRef),
           capabilities: cap,
           cartReady: this.cartReady(f),
           purchaseReady: await this.purchaseReady(f),
-        });
+        };
+        if (askOnly(f)) return { ...modelData(data), flowId: f.id };
+        return this.result(f, "connection", data);
       });
     });
   }

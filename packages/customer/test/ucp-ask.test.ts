@@ -16,6 +16,7 @@ function fixture(available = true, shopping = true) {
   }));
   const history: {operationRef: string; idempotencyKey: string; body: Record<string, unknown>}[] = [];
   const replies = new Map<string, unknown>();
+  let contextStore = "";
   let loseNext = false;
   let replaceRoute = false;
   let identity = "first-owner";
@@ -25,13 +26,20 @@ function fixture(available = true, shopping = true) {
     status: async () => ({ok: true, value: {state: "ready", identity: {did: identity}, companies: merchants,
       sessions: merchants.map(({ companyRef }) => ({companyRef, connected: true}))}}),
     operations: async () => ({ok: true, value: merchants.flatMap(({ companyRef }) => [
-      ...(shopping ? [{companyRef, operationRef: `search:${companyRef}`, operationId: "search_catalog", channel: "ucp", method: "POST"}] : []),
+      ...(contextStore ? [{companyRef, operationRef: `context:${companyRef}`, operationId: "get_store_context", channel: "ucp", method: "GET"}] : []),
+      ...(shopping || contextStore ? [{companyRef, operationRef: `search:${companyRef}`, operationId: "search_catalog", channel: "ucp", method: "POST"}] : []),
+      {companyRef, operationRef: `common:${companyRef}`, operationId: "other_common", channel: "ucp", method: "GET"},
       {companyRef, operationRef: `old:${companyRef}`, operationId: "consultation.messages.submit", channel: "openapi", method: "POST"},
       {companyRef, operationRef: `lookalike:${companyRef}`, operationId: "ask_business", channel: "openapi", method: "POST"},
       ...(available ? [{companyRef, operationRef: `${replaceRoute ? "new" : "ask"}:${companyRef}`, operationId: "ask_business", channel: "ucp", method: "POST"}] : []),
     ])}),
     request: async value => {
       const request = value as typeof history[number];
+      if (request.operationRef.startsWith("context:")) return {ok:true,value:{status:200,body:{
+        ucp:{version,status:"success",capabilities:{"com.frontvia.shopping.store_context":[{version}]}},
+        store_id:contextStore, connection:{connection_id:"native",generation:1},
+        default_context:{country:"CN",currency:"CNY",locale:"zh-CN"},
+      }}};
       history.push(structuredClone(request));
       assert.match(request.operationRef, /^(ask|new):shop-[12]$/);
       assert.match(request.idempotencyKey, /^[a-f0-9-]{36}$/);
@@ -56,7 +64,7 @@ function fixture(available = true, shopping = true) {
     set: (key, value) => saved.set(key, structuredClone(value)),
     keys: prefix => [...saved.keys()].filter(key => key.startsWith(prefix)),
   });
-  return {history, replies, service, loseReceipt: () => { loseNext = true; },
+  return {history, replies, service, saved, addShopping: (store: string) => { contextStore = store; }, loseReceipt: () => { loseNext = true; },
     changeRoute: () => { replaceRoute = true; }, changeIdentity: () => { identity = "other-owner"; }};
 }
 
@@ -220,7 +228,11 @@ test("A Common-only merchant can answer without advertising a shopping flow", as
   const f = fixture(true, false);
   const service = f.service();
   const connected = await service.connect("topic", "first.example");
-  assert.deepEqual(connected.capabilities.methods.map((m:any)=>m.method), ["commerce.capabilities.get", "ucp.ask"]);
+  assert.deepEqual(connected.capabilities.methods.map((m:any)=>m.method), ["ucp.ask"]);
+  assert.equal(connected.ui, undefined);
+  assert(!connected.sites[0].description.methods.includes("commerce.capabilities.get"));
+  assert.equal(service.list("topic")[0]?.kind, "ask");
+  await assert.rejects(service.openStore("first.example", crypto.randomUUID()), {code:"SITE_NOT_APPROVED"});
   assert.equal(connected.cartReady, false);
   assert.equal(connected.purchaseReady, false);
   const answer = await service.tool("topic", "frontvia_ask",
@@ -228,3 +240,42 @@ test("A Common-only merchant can answer without advertising a shopping flow", as
   assert.equal(answer.answer, "Merchant answer 1");
   assert.deepEqual(f.history.map(row=>row.operationRef), ["ask:shop-1"]);
 })
+
+test("Ask-only chats adopt Store Context once and never rebind a real store", async () => {
+  const f = fixture(true, false);
+  const service = f.service();
+  const {flowId} = await service.connect("topic", "first.example");
+  const ask = {action:"ask", flowId, query:"What material is it?"};
+  await service.tool("topic", "frontvia_ask", ask, "before");
+  f.addShopping("physical");
+  const upgraded = await service.connect("topic", "first.example");
+  await service.tool("topic", "frontvia_ask", {...ask,query:"And the lid?"}, "after");
+  assert.deepEqual(f.history[1]?.body.conversation, {id:"server-1"});
+  assert.equal(upgraded.flowId, flowId);
+  assert.equal(service.flow("topic", flowId).storeId, "physical");
+  assert.equal(service.flow("topic", flowId).connection?.connection_id, "native");
+  assert(upgraded.capabilities.methods.some((m:any) => m.method === "commerce.products.search"));
+  f.addShopping("another");
+  await assert.rejects(f.service().connect("topic", "first.example"), {code:"STORE_BINDING_MISMATCH"});
+})
+
+test("Only empty legacy Ask flows can adopt the same merchant's new Store Context", async () => {
+  for (const hasCart of [false, true]) {
+    const f = fixture(true, false);
+    const {flowId} = await f.service().connect("topic", "first.example");
+    const stored = f.saved.get(`flow:${flowId}`);
+    stored.capabilities = {store_id:stored.storeId, methods:["commerce.capabilities.get", "ucp.ask"]
+      .map(method => ({method, availability:"supported"}))};
+    if (hasCart) stored.cart = {id:"existing"};
+    f.addShopping("physical");
+    const restart = f.service();
+    const reconnect = restart.connect("topic", "first.example");
+    if (hasCart) {
+      await assert.rejects(reconnect, {code:"STORE_BINDING_MISMATCH"});
+      assert.equal(restart.flow("topic", flowId).storeId, "shop-1");
+    } else {
+      assert.equal((await reconnect).flowId, flowId);
+      assert.equal(restart.flow("topic", flowId).storeId, "physical");
+    }
+  }
+});

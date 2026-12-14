@@ -303,7 +303,7 @@ function AccountServicePage({
                     </div>
                   </div>
                 </div>
-                {flow ? (
+                {flow && flowKind(flow) !== "ask" ? (
                   <div
                     key={`${merchant.key}:${flow.flowId}`}
                     className="fv-shop-content"

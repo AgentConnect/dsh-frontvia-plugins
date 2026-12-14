@@ -2,6 +2,7 @@ import React, { useId, useState } from "react";
 import { ArrowRight, Store } from "lucide-react";
 import {
   filterServiceMerchants,
+  flowKind,
   merchantCommerceSite,
   type Merchant,
 } from "./service-merchants.js";
@@ -70,9 +71,9 @@ export function MerchantPicker({
             const consultation =
               merchant.sites.some((site) =>
                 site.description?.methods?.some((method) =>
-                  /^(consultation|knowledge)\./.test(method),
+                  method === "ucp.ask" || /^(consultation|knowledge)\./.test(method),
                 ),
-              ) || merchant.flows.some((flow) => flow.kind === "consultation");
+              ) || merchant.flows.some((flow) => flowKind(flow) !== "shopping");
             const ambiguous = merchants.some(
               (other) =>
                 other.key !== merchant.key &&

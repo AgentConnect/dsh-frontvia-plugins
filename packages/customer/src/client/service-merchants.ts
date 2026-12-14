@@ -24,7 +24,7 @@ export type Merchant = {
 };
 export type ServiceSelection = { merchantKey?: string; flowId?: string };
 export const flowKind = (flow: ServiceFlow) =>
-  flow.kind === "consultation" ? "consultation" : "shopping";
+  flow.kind === "consultation" || flow.kind === "ask" ? flow.kind : "shopping";
 
 export function merchantCommerceSite(merchant: Merchant) {
   return (
@@ -78,7 +78,7 @@ export function serviceMerchants(
     if (
       !site.service?.store_id &&
       !site.description?.methods?.some((m) =>
-        /^(commerce|consultation|knowledge)\./.test(m),
+        m === "ucp.ask" || /^(commerce|consultation|knowledge)\./.test(m),
       ) &&
       !flows.some((f) => f.siteId === site.id)
     )

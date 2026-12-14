@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   serviceMerchants,
+  flowKind,
   resolveServiceSelection,
   readServiceSelection,
   saveServiceSelection,
@@ -218,4 +219,17 @@ test("removing the selected merchant falls back to a current merchant without de
       ?.flows[0].flowId,
     "a-cart",
   );
+});
+
+test("Ask-only merchants remain visible for chat without a shopping entry or cart history", () => {
+  const ask = { id: "ask", description: {methods: ["ucp.ask"]} };
+  const chat = flow("ask-chat", "ask", "ask");
+  for (const history of [[], [chat]]) {
+    const merchants = serviceMerchants([ask], history);
+    assert.equal(merchants.length, 1);
+    assert.equal(merchantCommerceSite(merchants[0]), undefined);
+  }
+  assert.equal(flowKind(chat), "ask");
+  const mixed = {...ask, description:{methods:["ucp.ask","commerce.capabilities.get"]}};
+  assert.equal(merchantCommerceSite(serviceMerchants([mixed], [chat])[0])?.id, "ask");
 });

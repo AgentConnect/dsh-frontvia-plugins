@@ -29,18 +29,19 @@ const aftersalesMethods = {
 } as const;
 
 // Common Ask can coexist with the merchant's existing Commerce protocol.
-function hasShopping(operations: Operation[]) {
-  return operations.some(op => op.channel === 'ucp' && op.operationId !== 'ask_business');
+function hasShopping(operations: Operation[], methods: string[]) {
+  return methods.length > 0 || operations.some(op => op.channel === 'ucp' && op.operationId === 'get_store_context');
 }
 
 export function storeProtocols(capabilities: string[] | undefined, operations: Operation[]) {
-  const ucp = hasShopping(operations);
+  const shopping = ucpBusinessMethods(operations);
+  const ucp = hasShopping(operations, shopping);
   const ask = askOperations(capabilities, operations).length === 1;
   const legacy = operations.filter(op => op.channel !== 'ucp').map(op => op.operationId)
     .filter((m): m is string => typeof m === 'string' &&
       (/^(commerce|consultation|knowledge)\./.test(m) || Object.hasOwn(aftersalesMethods,m)));
-  const methods = ucp ? [...legacy.filter(allowedLegacyMethod), ...ucpBusinessMethods(operations)] : legacy;
-  if (ucp || ask) methods.push('commerce.capabilities.get');
+  const methods = ucp ? [...legacy.filter(allowedLegacyMethod), ...shopping] : legacy;
+  if (ucp) methods.push('commerce.capabilities.get');
   if (ask) methods.push(ASK_METHOD);
   return {ucp, methods:[...new Set(methods)]};
 }
@@ -133,11 +134,11 @@ export class Pap03Transport {
       return requestAsk(route,params as AskInput,request=>this.send(request,signal,true));
     }
     const ucpMethods=ucpBusinessMethods(operations);
-    const useUcp = store.ucp || hasShopping(operations);
+    const useUcp = store.ucp || hasShopping(operations, ucpMethods);
     if (!useUcp && method === 'commerce.capabilities.get' && ask.length === 1 &&
         !operations.some(op => op.operationId === method)) {
-      return {result:{data:{store_id:store.companyRef, methods:['commerce.capabilities.get', ASK_METHOD]
-        .map(method=>({method,availability:'supported'}))}}};
+      return {result:{data:{store_id:store.companyRef, ucpAskOnly:true, ucpSyntheticStoreId:store.companyRef,
+        methods:[{method:ASK_METHOD,availability:'supported'}]}}};
     }
     if(useUcp && method==='commerce.capabilities.get') {
       const contexts=operations.filter(op=>op.channel==='ucp'&&op.operationId==='get_store_context');
