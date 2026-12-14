@@ -1,9 +1,7 @@
 import {measure} from "./action-progress.js";
-import {ucpBusinessMethods} from './ucp-business.js';
-import {ASK_METHOD,askOperations} from './ucp-ask.js';
 import {createHash} from 'node:crypto';
 import type {PapOperationsClient} from '@awiki/dsh-pap/product-api';
-import {Pap03Transport,PapRequestError,type StoreConnection} from './pap03-transport.js';
+import {Pap03Transport,PapRequestError,storeProtocols,type StoreConnection} from './pap03-transport.js';
 import type {PapPort,BusinessSite} from './pap-port.js';
 import {fail,PapError} from './state.js';
 
@@ -33,9 +31,9 @@ export class Pap03Business implements PapPort {
       for(const c of state.companies??[]){
         if(typeof c.domain!=='string'||typeof c.companyId!=='string'||typeof c.companyRef!=='string')continue;
         const own=operations.filter((op:any)=>op.companyRef===c.companyRef);
-        const ask=askOperations(c.ucpCapabilities,own).length===1;
-        const methods=[...new Set([...own.filter((op:any)=>typeof op.operationId==='string').map((op:any)=>op.operationId),...ucpBusinessMethods(own),...(own.some((op:any)=>op.channel==='ucp')?['commerce.capabilities.get']:[]),...(ask?[ASK_METHOD]:[])])];
-        const store={ucp:own.some((op:any)=>op.channel==='ucp'),ucpCapabilities:c.ucpCapabilities,ucpFulfillmentParents:c.ucpFulfillmentParents,domain:c.domain,companyRef:c.companyRef,companyId:c.companyId,name:c.name??c.domain,methods};
+        const store={ucpCapabilities:c.ucpCapabilities,ucpFulfillmentParents:c.ucpFulfillmentParents,
+          domain:c.domain,companyRef:c.companyRef,companyId:c.companyId,name:c.name??c.domain,
+          ...storeProtocols(c.ucpCapabilities,own)};
         this.transport.restore(store);
         const ref=createHash('sha256').update(JSON.stringify([store.companyRef,this.epoch])).digest('hex');
         this.connections.set(ref,{store,identity:this.epoch});

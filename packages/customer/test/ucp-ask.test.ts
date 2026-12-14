@@ -8,7 +8,7 @@ import { tools } from "../src/tools.js";
 const version = "2026-08-25";
 const capability = "dev.ucp.common.ask";
 
-function fixture(available = true) {
+function fixture(available = true, shopping = true) {
   const saved = new Map<string, any>();
   const merchants = ["first.example", "second.example"].map((domain, index) => ({
     domain, companyId: `https://${domain}`, companyRef: `shop-${index+1}`,
@@ -25,7 +25,7 @@ function fixture(available = true) {
     status: async () => ({ok: true, value: {state: "ready", identity: {did: identity}, companies: merchants,
       sessions: merchants.map(({ companyRef }) => ({companyRef, connected: true}))}}),
     operations: async () => ({ok: true, value: merchants.flatMap(({ companyRef }) => [
-      {companyRef, operationRef: `search:${companyRef}`, operationId: "search_catalog", channel: "ucp", method: "POST"},
+      ...(shopping ? [{companyRef, operationRef: `search:${companyRef}`, operationId: "search_catalog", channel: "ucp", method: "POST"}] : []),
       {companyRef, operationRef: `old:${companyRef}`, operationId: "consultation.messages.submit", channel: "openapi", method: "POST"},
       {companyRef, operationRef: `lookalike:${companyRef}`, operationId: "ask_business", channel: "openapi", method: "POST"},
       ...(available ? [{companyRef, operationRef: `${replaceRoute ? "new" : "ask"}:${companyRef}`, operationId: "ask_business", channel: "ucp", method: "POST"}] : []),
@@ -179,3 +179,52 @@ test("an expired call cannot silently open another turn, even after restarting C
   await assert.rejects(ask(), {code: "UCP_ASK_EXPIRED"});
   assert.equal(f.history.length, 1);
 });
+
+test("Common Ask preserves legacy shopping capabilities and dispatch after restart", async () => {
+  const company = {domain: "mixed.example", companyId: "https://mixed.example", companyRef: "shop", ucpCapabilities: [capability]};
+  const calls: string[] = [];
+  const methods = ["commerce.capabilities.get", "commerce.products.search", "commerce.carts.create", "commerce.orders.get"];
+  const sdk: PapOperationsClient = {
+    requestTimeoutMs: 1000,
+    connect: async () => ({ok: true, value: {company}}),
+    status: async () => ({ok: true, value: {state: "ready", identity: {did:"owner"}, companies:[company],
+      sessions:[{companyRef:"shop", connected:true}]}}),
+    operations: async () => ({ok:true, value:[
+      ...methods.map(operationId => ({companyRef:"shop", method:"POST", channel:"openapi", operationId, operationRef:operationId})),
+      {companyRef:"shop", method:"POST", channel:"ucp", operationId:"ask_business", operationRef:"ask"},
+    ]}),
+    request: async input => {
+      const {operationRef} = input as {operationRef:string};
+      calls.push(operationRef);
+      const data = operationRef === methods[0] ? {store_id:"real", methods:methods.map(method=>({method,availability:"supported"})),
+        business_profiles:[{id:"legacy"}]} : {items:["mug"]};
+      return {ok:true, value:{status:200, body:{result:{data}}}};
+    },
+  };
+  for (const restore of [false,true]) {
+    const business = new Pap03Business(sdk);
+    if (restore) await business.refresh();
+    else await business.prepareDomain(company.domain);
+    const {connectionRef} = await business.connect(company.domain);
+    const result = await business.request(connectionRef, methods[0], {}) as any;
+    assert.equal(result.result.data.ucp, undefined);
+    assert.deepEqual(result.result.data.business_profiles, [{id:"legacy"}]);
+    assert.deepEqual(result.result.data.methods.map((m:any)=>m.method), [...methods, "ucp.ask"]);
+    assert.deepEqual(await business.request(connectionRef, methods[1], {query:"mug"}), {result:{data:{items:["mug"]}}});
+    assert.equal(await business.askOperationRef(connectionRef), "ask");
+  }
+  assert.deepEqual(calls, [methods[0], methods[1], methods[0], methods[1]]);
+})
+
+test("A Common-only merchant can answer without advertising a shopping flow", async () => {
+  const f = fixture(true, false);
+  const service = f.service();
+  const connected = await service.connect("topic", "first.example");
+  assert.deepEqual(connected.capabilities.methods.map((m:any)=>m.method), ["commerce.capabilities.get", "ucp.ask"]);
+  assert.equal(connected.cartReady, false);
+  assert.equal(connected.purchaseReady, false);
+  const answer = await service.tool("topic", "frontvia_ask",
+    {action:"ask",flowId:connected.flowId,query:"What do you sell?"}, "only");
+  assert.equal(answer.answer, "Merchant answer 1");
+  assert.deepEqual(f.history.map(row=>row.operationRef), ["ask:shop-1"]);
+})

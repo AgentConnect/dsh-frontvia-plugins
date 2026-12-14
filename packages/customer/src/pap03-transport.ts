@@ -28,6 +28,23 @@ const aftersalesMethods = {
   'aftersales.withdraw': { method:'POST', path:['order_id','case_id'], query:[] },
 } as const;
 
+// Common Ask can coexist with the merchant's existing Commerce protocol.
+function hasShopping(operations: Operation[]) {
+  return operations.some(op => op.channel === 'ucp' && op.operationId !== 'ask_business');
+}
+
+export function storeProtocols(capabilities: string[] | undefined, operations: Operation[]) {
+  const ucp = hasShopping(operations);
+  const ask = askOperations(capabilities, operations).length === 1;
+  const legacy = operations.filter(op => op.channel !== 'ucp').map(op => op.operationId)
+    .filter((m): m is string => typeof m === 'string' &&
+      (/^(commerce|consultation|knowledge)\./.test(m) || Object.hasOwn(aftersalesMethods,m)));
+  const methods = ucp ? [...legacy.filter(allowedLegacyMethod), ...ucpBusinessMethods(operations)] : legacy;
+  if (ucp || ask) methods.push('commerce.capabilities.get');
+  if (ask) methods.push(ASK_METHOD);
+  return {ucp, methods:[...new Set(methods)]};
+}
+
 function askRoute(routes: UcpOperation[]) {
   if(routes.length!==1)throw new PapError('UCP_ASK_UNAVAILABLE');
   return routes[0]!;
@@ -65,12 +82,9 @@ export class Pap03Transport {
     if(typeof companyRef!=='string'||!companyRef||typeof companyId!=='string'||!companyId)throw new Error('INVALID_PAP_COMPANY');
     if(expected && (expected.companyRef!==companyRef || expected.companyId!==companyId)) throw new PapError('PAP_STORE_CHANGED');
     const operations=await this.operations(companyRef);
-    const methods=operations.map(o=>o.operationId).filter((m):m is string=>typeof m==='string'&&(/^(commerce|consultation|knowledge)\./.test(m)||Object.hasOwn(aftersalesMethods,m)));
-    const ucp=operations.some(op=>op.channel==='ucp');
-    const ask=askOperations(connected.company?.ucpCapabilities,operations).length===1;
-    const store={domain,companyRef,companyId,ucp,ucpCapabilities:connected.company?.ucpCapabilities,ucpFulfillmentParents:connected.company?.ucpFulfillmentParents,name:connected.company?.name??domain,methods:[...new Set(ucp
-      ? [...methods.filter(allowedLegacyMethod),...ucpBusinessMethods(operations),'commerce.capabilities.get',...(ask?[ASK_METHOD]:[])]
-      : methods)]};
+    const store={domain,companyRef,companyId,ucpCapabilities:connected.company?.ucpCapabilities,
+      ucpFulfillmentParents:connected.company?.ucpFulfillmentParents,name:connected.company?.name??domain,
+      ...storeProtocols(connected.company?.ucpCapabilities,operations)};
     this.stores.set(domain,store);return {...store,methods:[...store.methods]};
   }
   restore(store:StoreConnection){this.stores.set(store.domain,{...store,methods:[...store.methods]});}
@@ -119,7 +133,12 @@ export class Pap03Transport {
       return requestAsk(route,params as AskInput,request=>this.send(request,signal,true));
     }
     const ucpMethods=ucpBusinessMethods(operations);
-    const useUcp = store.ucp || operations.some(op=>op.channel==='ucp');
+    const useUcp = store.ucp || hasShopping(operations);
+    if (!useUcp && method === 'commerce.capabilities.get' && ask.length === 1 &&
+        !operations.some(op => op.operationId === method)) {
+      return {result:{data:{store_id:store.companyRef, methods:['commerce.capabilities.get', ASK_METHOD]
+        .map(method=>({method,availability:'supported'}))}}};
+    }
     if(useUcp && method==='commerce.capabilities.get') {
       const contexts=operations.filter(op=>op.channel==='ucp'&&op.operationId==='get_store_context');
       if(contexts.length>1)throw new Error('AMBIGUOUS_UCP_OPERATION');
@@ -177,7 +196,14 @@ export class Pap03Transport {
     } else if(operation.method==='POST')request={operationRef:operation.operationRef,body:params};
     else throw new Error('UNSUPPORTED_BUSINESS_MAPPING');
     signal?.throwIfAborted();
-    return (await this.send(request,signal)).body;
+    const body = (await this.send(request,signal)).body;
+    if (method === 'commerce.capabilities.get' && !useUcp && Array.isArray(body?.result?.data?.methods)) {
+      const data = body.result.data;
+      const methods = data.methods.filter((entry: any) => entry?.method !== ASK_METHOD);
+      if (ask.length === 1) methods.push({method:ASK_METHOD,availability:'supported'});
+      return {...body,result:{...body.result,data:{...data,methods}}};
+    }
+    return body;
   }
   private async send(request:UcpRequest,signal?:AbortSignal,ucp=false):Promise<UcpResponse> {
     const client: PapOperationsClient & {request(input:unknown,signal?:AbortSignal,report?:(phase:Exclude<ActionPhase,"prepare">)=>void):Promise<ProductResult>} = this.pap;
