@@ -135,6 +135,10 @@ function supportsCustomerFlow(methods?: string[]) {
   return methods?.includes("commerce.capabilities.get") || methods?.includes(ASK_METHOD);
 }
 
+function onlyAskAdvertised(methods?: string[]) {
+  return methods?.includes(ASK_METHOD) && !methods.includes("commerce.capabilities.get");
+}
+
 function askOnly(f: Flow) {
   const cap = f.capabilities;
   if (!cap || f.storeId !== cap.store_id || f.connection || cap.ucp || cap.ucp_connection) return false;
@@ -196,6 +200,7 @@ const privateKeys = new Set([
   "session_id",
   "note",
   "extensions",
+  "legacyCompanyRef",
 ]);
 export function modelData(value: any): any {
   if (Array.isArray(value)) return value.slice(0, 20).map(modelData);
@@ -252,6 +257,9 @@ export class CustomerService {
     return f;
   }
   list(sessionId?: string) {
+    const chatSites = new Set(this.pap.sites()
+      .filter(site => onlyAskAdvertised(site.description?.methods))
+      .map(site => site.id));
     return this.vault
       .keys("flow:")
       .map((k) => this.vault.get<Flow>(k)!)
@@ -261,7 +269,7 @@ export class CustomerService {
         flowId: f.id,
         sessionId: f.sessionId,
         siteId: f.siteId,
-        ...(askOnly(f) ? { kind: "ask" } : {}),
+        ...(askOnly(f) || chatSites.has(f.siteId) ? { kind: "ask" } : {}),
         updatedAt: f.updatedAt,
         pending: !!f.pending,
       }))
@@ -369,7 +377,9 @@ export class CustomerService {
     const sameSyntheticId = cap.ucp_connection && f.storeId === cap.ucpSyntheticStoreId && !f.connection;
     const syntheticStore = sameSyntheticId && f.capabilities?.ucp === true && !f.capabilities.ucp_connection;
     // A chat can adopt its own newly discovered store, never move commerce state.
-    const upgradeAsk = sameSyntheticId && cap.ucp === true && askOnly(f) && !f.cart && !f.checkout && !f.ucpPurchase &&
+    const sameCompany = (sameSyntheticId && cap.ucp === true) ||
+      (!cap.ucp && !cap.ucp_connection && cap.legacyCompanyRef === f.storeId);
+    const upgradeAsk = sameCompany && askOnly(f) && !f.cart && !f.checkout && !f.ucpPurchase &&
       !f.quote && !f.order && !f.orders && !f.viewedOrder && !f.operation && !f.pending && !f.intent &&
       !f.delivery && !f.paymentQr && !Object.keys(f.commands).length;
     if (configured && configured !== cap.store_id) fail("STORE_BINDING_MISMATCH");
@@ -502,6 +512,18 @@ export class CustomerService {
               updatedAt: "",
             };
         if (f.connectionRef !== c.connectionRef) fail("IDENTITY_CHANGED");
+        // Shopping can be withdrawn temporarily. Keep the real binding and all
+        // buyer resources intact while continuing Ask under the same PAP owner.
+        if (existing && onlyAskAdvertised(site?.description?.methods) && !askOnly(f)) {
+          this.capabilitiesCache.clear();
+          const cap = await this.read(f, "capabilities.get");
+          if (cap.ucpAskOnly !== true || (policy.storeId && policy.storeId !== f.storeId))
+            fail("STORE_BINDING_MISMATCH");
+          return { ...modelData({
+            sites: this.pap.sites(), connection: this.pap.status(c.connectionRef),
+            capabilities: cap, cartReady: false, purchaseReady: false,
+          }), flowId: f.id };
+        }
         await this.currentCapabilities(f, askOnly(f), !existing && !policy.storeId);
         const cap = f.capabilities;
         if (policy.storeId && cap.store_id !== policy.storeId)

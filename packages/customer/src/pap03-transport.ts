@@ -202,7 +202,8 @@ export class Pap03Transport {
       const data = body.result.data;
       const methods = data.methods.filter((entry: any) => entry?.method !== ASK_METHOD);
       if (ask.length === 1) methods.push({method:ASK_METHOD,availability:'supported'});
-      return {...body,result:{...body.result,data:{...data,methods}}};
+      // Bind the legacy metadata to the PAP company that supplied it, never a wire-provided marker.
+      return {...body,result:{...body.result,data:{...data,methods,legacyCompanyRef:store.companyRef,ucpAskOnly:false}}};
     }
     return body;
   }

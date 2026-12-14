@@ -85,7 +85,7 @@ export class Pap03Business implements PapPort {
   }
   status(ref?:string){return [...this.connections.keys()].filter(r=>(!ref||r===ref)&&this.canAccess(r)).map(r=>{const {store}=this.current(r);return {connectionRef:r,siteId:store.domain,label:store.name,domain:store.domain,issuer:store.companyId,resource:store.companyId,signedIn:false,connected:true};});}
   identity(ref:string){const {store}=this.current(ref);return {issuer:store.companyId,resource:store.companyId,signedIn:false};}
-  capabilityCacheKey(ref:string){const value=this.current(ref);return createHash('sha256').update(JSON.stringify([value.identity,value.store.companyRef,this.catalogGeneration,this.publicState.sessions.filter((s:any)=>s.companyRef===value.store.companyRef)])).digest('hex');}
+  capabilityCacheKey(ref:string){const value=this.current(ref);return createHash('sha256').update(JSON.stringify([value.identity,value.store.companyRef,value.store.methods,this.catalogGeneration,this.publicState.sessions.filter((s:any)=>s.companyRef===value.store.companyRef)])).digest('hex');}
   async askOperationRef(ref:string,signal?:AbortSignal){
     signal?.throwIfAborted();
     await this.refresh();

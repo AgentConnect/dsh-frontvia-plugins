@@ -233,3 +233,13 @@ test("Ask-only merchants remain visible for chat without a shopping entry or car
   const mixed = {...ask, description:{methods:["ucp.ask","commerce.capabilities.get"]}};
   assert.equal(merchantCommerceSite(serviceMerchants([mixed], [chat])[0])?.id, "ask");
 });
+
+test("current Ask-only discovery overrides historical shopping without changing stored history", () => {
+  const cart = flow("old-cart", "shop");
+  const current = {id:"shop", description:{methods:["ucp.ask"]}};
+  const merchants = serviceMerchants([current], [cart]);
+  assert.equal(merchantCommerceSite(merchants[0]), undefined);
+  const selected = resolveServiceSelection(merchants, {flowId:cart.flowId}).flow;
+  assert.ok(!selected || flowKind(selected) !== "shopping");
+  assert.equal(cart.kind, "shopping");
+});

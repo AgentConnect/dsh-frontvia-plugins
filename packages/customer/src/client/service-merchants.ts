@@ -74,6 +74,7 @@ export function serviceMerchants(
 ): Merchant[] {
   const groups = new Map<string, Merchant>();
   const keys = new Map<string, string>();
+  const chatOnly = new Set<string>();
   for (const site of sites) {
     if (
       !site.service?.store_id &&
@@ -88,6 +89,8 @@ export function serviceMerchants(
         ? JSON.stringify([site.issuer, site.service.store_id])
         : JSON.stringify([site.id]);
     keys.set(site.id, key);
+    const methods = site.description?.methods;
+    if (methods?.includes("ucp.ask") && !methods.includes("commerce.capabilities.get")) chatOnly.add(site.id);
     let group = groups.get(key);
     if (!group) {
       group = {
@@ -103,6 +106,8 @@ export function serviceMerchants(
     group.sites.push(site);
   }
   for (const flow of flows) {
+    // A saved cart cannot restore a shopping entry the site has withdrawn.
+    if (chatOnly.has(flow.siteId) && flowKind(flow) === "shopping") continue;
     const key = keys.get(flow.siteId);
     if (key !== undefined) groups.get(key)?.flows.push(flow);
   }
