@@ -6,10 +6,12 @@ export const ASK_METHOD = "ucp.ask";
 const ASK_CAPABILITY = "dev.ucp.common.ask";
 const VERSION = "2026-08-25";
 
-type AskOperation = UcpOperation & { account?: boolean; blocked?: boolean };
+type AskOperation = UcpOperation & { account?: boolean; blocked?: boolean; askBinding?: string };
 export function askOperations(capabilities: string[] | undefined, operations: AskOperation[]) {
   return capabilities?.includes(ASK_CAPABILITY)
-    ? operations.filter(operation => operation.channel === "ucp" && operation.operationId === "ask_business"
+    ? operations.filter((operation): operation is AskOperation & {askBinding: string} =>
+      typeof operation.askBinding === "string" && /^[a-f0-9]{64}$/.test(operation.askBinding) &&
+      operation.channel === "ucp" && operation.operationId === "ask_business"
       && operation.method === "POST" && !operation.account && !operation.blocked && !operation.pathParameters?.length)
     : [];
 }

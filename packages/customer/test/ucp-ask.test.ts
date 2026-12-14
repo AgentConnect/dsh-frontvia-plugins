@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash } from "node:crypto";
 import type { PapOperationsClient } from "@awiki/dsh-pap/product-api";
 import { CustomerService } from "../src/core.js";
 import { Pap03Business } from "../src/pap03-business.js";
@@ -24,11 +25,12 @@ function fixture(available = true, shopping = true) {
   let generation = 1;
   let sessionRef = "session";
   let rotateOnSend = false;
+  let selected = "A";
   const sdk: PapOperationsClient = {
     requestTimeoutMs: 1000,
     connect: async domain => ({ok: true, value: {company: merchants.find(merchant => merchant.domain === domain)}}),
     status: async () => ({ok: true, value: {state: "ready", identity: {did: identity}, companies: merchants,
-      sessions: merchants.map(({ companyRef }) => ({companyRef, connected: true, sessionRef: sessionRef + companyRef, generation}))}}),
+      sessions: merchants.flatMap(({ companyRef }) => ["A","B"].map(key => ({companyRef, connected: true, sessionRef: sessionRef + companyRef + key, generation})))}}),
     operations: async () => ({ok: true, value: merchants.flatMap(({ companyRef }) => [
       ...(legacyStore ? ["commerce.capabilities.get","commerce.products.search"].map(operationId =>
         ({companyRef, operationRef:operationId, operationId, channel:"openapi", method:"POST"})) : []),
@@ -37,7 +39,7 @@ function fixture(available = true, shopping = true) {
       {companyRef, operationRef: `common:${companyRef}`, operationId: "other_common", channel: "ucp", method: "GET"},
       {companyRef, operationRef: `old:${companyRef}`, operationId: "consultation.messages.submit", channel: "openapi", method: "POST"},
       {companyRef, operationRef: `lookalike:${companyRef}`, operationId: "ask_business", channel: "openapi", method: "POST"},
-      ...(available ? [{companyRef, operationRef: `${replaceRoute ? "new" : "ask"}:${companyRef}`, operationId: "ask_business", channel: "ucp", method: "POST"}] : []),
+      ...(available ? [{companyRef, operationRef: `${replaceRoute ? "new" : "ask"}:${companyRef}`, operationId: "ask_business", channel: "ucp", method: "POST", askBinding: createHash("sha256").update([companyRef,sessionRef,generation,selected].join("/")).digest("hex")}] : []),
     ])}),
     request: async value => {
       const request = value as typeof history[number];
@@ -49,6 +51,8 @@ function fixture(available = true, shopping = true) {
         store_id:contextStore, connection:{connection_id:"native",generation:1},
         default_context:{country:"CN",currency:"CNY",locale:"zh-CN"},
       }}};
+      assert.equal((value as {expectedAskBinding:string}).expectedAskBinding,
+        createHash("sha256").update([request.operationRef.split(":")[1],sessionRef,generation,selected].join("/")).digest("hex"));
       history.push(structuredClone(request));
       if (rotateOnSend) { generation++; rotateOnSend = false; }
       assert.match(request.operationRef, /^(ask|new):shop-[12]$/);
@@ -75,6 +79,7 @@ function fixture(available = true, shopping = true) {
     keys: prefix => [...saved.keys()].filter(key => key.startsWith(prefix)),
   });
   return {history, replies, service, saved,
+    switchBinding: () => { selected = "B"; },
     renew: () => { generation++; }, replace: () => { sessionRef = "other"; },
     rotateDuringRequest: () => { rotateOnSend = true; },
     enableCatalog: () => { shopping = true; }, legacy: (store: string) => { legacyStore = store; }, addShopping: (store: string) => { contextStore = store; }, loseReceipt: () => { loseNext = true; },
@@ -212,7 +217,7 @@ test("Common Ask preserves legacy shopping capabilities and dispatch after resta
       sessions:[{companyRef:"shop", connected:true, sessionRef:"session", generation:1}]}}),
     operations: async () => ({ok:true, value:[
       ...methods.map(operationId => ({companyRef:"shop", method:"POST", channel:"openapi", operationId, operationRef:operationId})),
-      {companyRef:"shop", method:"POST", channel:"ucp", operationId:"ask_business", operationRef:"ask"},
+      {companyRef:"shop", method:"POST", channel:"ucp", operationId:"ask_business", operationRef:"ask", askBinding:"a".repeat(64)},
     ]}),
     request: async input => {
       const {operationRef} = input as {operationRef:string};
@@ -450,4 +455,39 @@ test("withdrawing only real store metadata keeps Ask and the existing purchase b
   const restored = await service.connect("topic","first.example");
   assert.equal(restored.flowId,flowId);
   assert.equal(restored.ui.card,"connection");
+});
+
+test("Ask stops before disclosing follow-ups or retries to a replacement store", async () => {
+  for (const change of ["legacy","addShopping"] as const) {
+    const f = fixture();
+    f[change]("original");
+    const service = f.service();
+    const {flowId} = await service.connect("topic","first.example");
+    const args = {action:"ask",flowId,query:"What material?"};
+    await service.tool("topic","frontvia_ask",args,"first");
+    f[change]("changed");
+    await assert.rejects(service.tool("topic","frontvia_ask",args,"first"),{code:"STORE_BINDING_MISMATCH"});
+    const restart = f.service();
+    await assert.rejects(restart.connect("topic","first.example"),{code:"STORE_BINDING_MISMATCH"});
+    await assert.rejects(restart.tool("topic","frontvia_ask",args,"next"),{code:"STORE_BINDING_MISMATCH"});
+    assert.equal(f.history.length,1);
+    f[change]("original");
+    await restart.tool("topic","frontvia_ask",args,"next");
+    assert.deepEqual(f.history[1]!.body.conversation,{id:"server-1"});
+  }
+});
+
+test("Ask cannot retry after PAP switches the operation between two unchanged live sessions", async () => {
+  const f = fixture();
+  const service = f.service();
+  const {flowId} = await service.connect("topic","first.example");
+  const args = {action:"ask",flowId,query:"Any care instructions?"};
+  await service.tool("topic","frontvia_ask",args,"one");
+  f.switchBinding();
+  const restart = f.service();
+  await assert.rejects(restart.tool("topic","frontvia_ask",args,"one"),{code:"UCP_ASK_SESSION_CHANGED"});
+  assert.equal(f.history.length,1);
+  await restart.tool("topic","frontvia_ask",args,"two");
+  assert.equal(f.history[1]!.body.conversation,undefined);
+  assert.notEqual(f.history[0]!.idempotencyKey,f.history[1]!.idempotencyKey);
 });

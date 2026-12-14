@@ -1,5 +1,4 @@
-import {createHash} from 'node:crypto';
-import {requestUcp,ucpBusinessMethods,isUcpBusinessMethod,UCP_CHECKOUT_CONFIRMATION,UCP_PURCHASE_PROFILE,type UcpOperation,type UcpRequest,type UcpResponse} from './ucp-business.js';
+import {requestUcp,ucpBusinessMethods,isUcpBusinessMethod,UCP_CHECKOUT_CONFIRMATION,UCP_PURCHASE_PROFILE,type UcpRequest,type UcpResponse} from './ucp-business.js';
 import type {PapOperationsClient, ProductResult} from '@awiki/dsh-pap/product-api';
 import {actionObserver, measure, type ActionPhase} from "./action-progress.js";
 import {PapError} from './state.js';
@@ -14,7 +13,7 @@ function value(result:ProductResult):unknown {
   if(!result.ok)throw new PapRequestError(result.error);
   return result.value;
 }
-type Operation={channel?:string;operationRef:string;companyRef:string;operationId?:string;method:string;queryParameters?:{name:string;required:boolean}[];pathParameters?:string[];approvalProtocol?:string;account?:boolean;blocked?:boolean};
+type Operation={channel?:string;askBinding?:string;operationRef:string;companyRef:string;operationId?:string;method:string;queryParameters?:{name:string;required:boolean}[];pathParameters?:string[];approvalProtocol?:string;account?:boolean;blocked?:boolean};
 export type StoreConnection={ucp?:boolean;catalogOnly?:boolean;ucpCapabilities?:string[];ucpFulfillmentParents?:string[];domain:string;companyRef:string;companyId:string;name:string;methods:string[]};
 const allowedLegacyMethod = (method: string) => !method.startsWith('commerce.') ||
   method === 'commerce.capabilities.get' || method === 'commerce.connections.list';
@@ -49,18 +48,7 @@ export function storeProtocols(capabilities: string[] | undefined, operations: O
   return {ucp, catalogOnly, methods:[...new Set(methods)]};
 }
 
-// PAP selects the public session internally. Pin the eligible set for this
-// company so a restart or generation change cannot replay a turn in a new scope.
-export function askSessionKey(state: any, companyRef: string): string {
-  const sessions = state?.sessions?.filter((s:any) =>
-    s.companyRef === companyRef && s.connected && !s.account && !s.staleVersion);
-  if (!sessions?.length || sessions.some((s:any) => typeof s.sessionRef !== 'string' || !s.sessionRef ||
-      !Number.isSafeInteger(s.generation) || s.generation < 1)) throw new PapError('UCP_ASK_SESSION_CHANGED');
-  const bindings = sessions.map((s:any) => JSON.stringify([s.sessionRef, s.generation])).sort();
-  return createHash('sha256').update(JSON.stringify([companyRef, bindings])).digest('hex');
-}
-
-function askRoute(routes: UcpOperation[]) {
+function askRoute(routes: ReturnType<typeof askOperations>) {
   if(routes.length!==1)throw new PapError('UCP_ASK_UNAVAILABLE');
   return routes[0]!;
 }
@@ -108,8 +96,9 @@ export class Pap03Transport {
     if(!Array.isArray(operations))throw new Error('INVALID_PAP_OPERATIONS');
     return operations.filter((o):o is Operation=>!!o&&typeof o==='object'&&o.companyRef===company&&typeof o.operationRef==='string'&&typeof o.method==='string');
   }
-  async askOperationRef(store:StoreConnection):Promise<string> {
-    return askRoute(askOperations(store.ucpCapabilities,await this.operations(store.companyRef))).operationRef;
+  async askBinding(store:StoreConnection) {
+    const route = askRoute(askOperations(store.ucpCapabilities,await this.operations(store.companyRef)));
+    return {operationRef:route.operationRef, sessionKey:route.askBinding};
   }
   async request(target:string|StoreConnection,method:string,params:Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
     signal?.throwIfAborted();
@@ -145,11 +134,13 @@ export class Pap03Transport {
     if(method===ASK_METHOD) {
       const route=askRoute(ask);
       if(route.operationRef!==params.expectedOperationRef)throw new PapError('UCP_ASK_ROUTE_CHANGED');
-      const status = value(await this.pap.status());
+      if (route.askBinding !== params.expectedSessionKey) throw new PapError('UCP_ASK_SESSION_CHANGED');
       signal?.throwIfAborted();
-      if (askSessionKey(status,store.companyRef) !== params.expectedSessionKey)
-        throw new PapError('UCP_ASK_SESSION_CHANGED');
-      return requestAsk(route,params as AskInput,request=>this.send(request,signal,true));
+      // PAP checks the local precondition against its own dispatch snapshot.
+      return requestAsk(route,params as AskInput,request=>{
+        const pinned = {...request, expectedAskBinding:route.askBinding};
+        return this.send(pinned,signal,true);
+      });
     }
     const ucpMethods=ucpBusinessMethods(operations);
     const useUcp = store.ucp || hasShopping(operations, ucpMethods);

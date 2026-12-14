@@ -219,11 +219,28 @@ test('DSH buyer Agent discovers and continues a public UCP Ask against the test 
   assert.equal(asked().length, priorCount, 'A topic cannot send a turn through another topic’s flow')
   const separateFlow = await connect('ask-topic-b', merchant)
   assert.notEqual(separateFlow, flowId)
-  const other = await ask('ask-topic-b', separateFlow, 'What is your return policy?')
+  const policyQuestion = 'What is your return policy?'
+  const policyCall = randomUUID()
+  const other = await ask('ask-topic-b', separateFlow, policyQuestion, policyCall)
   assert(!other.error, JSON.stringify(other.error))
   const unrelated = asked().at(-1)!
   assert.equal(unrelated.body?.conversation, undefined)
   assert.notEqual(unrelated.conversation?.id, initial.conversation.id)
+
+  // Both sessions remain connected. Only the actual binding of Ask changes.
+  const route = operationList.value.find((op: {operationId: string}) => op.operationId === 'ask_business')
+  const second = await pap.manager.manage({action:'session/connect', companyRef:route.companyRef})
+  assert(second.ok)
+  assert.deepEqual(await ask('ask-topic-b', separateFlow, policyQuestion, policyCall), other)
+  const changed = await pap.manager.manage({action:'operation/enable', operationRef:route.operationRef, sessionRef:second.value.sessionRef})
+  assert(changed.ok)
+  const beforeSwitch = asked().length
+  assert.equal((await ask('ask-topic-b', separateFlow, policyQuestion, policyCall)).error?.code, 'UCP_ASK_SESSION_CHANGED')
+  assert.equal(asked().length, beforeSwitch)
+  const fresh = await ask('ask-topic-b', separateFlow, policyQuestion)
+  assert(!fresh.error, JSON.stringify(fresh.error))
+  assert.equal(asked().at(-1)?.body?.conversation, undefined)
+  assert.notEqual(asked().at(-1)?.conversation?.id, unrelated.conversation?.id)
 
   const disabledFlow = await connect(topic, disabledMerchant, false)
   assert(requests.some(item => item.address === `${disabledMerchant}/.well-known/ucp` && item.status === 200))
@@ -236,6 +253,7 @@ test('DSH buyer Agent discovers and continues a public UCP Ask against the test 
   assert.deepEqual(writes, asked(), 'All outbound non-GET requests were to UCP Ask')
   for (const request of asked()) {
     assert.equal(new URL(request.address).origin, merchant)
+    assert(!Object.hasOwn(request.body!, 'expectedAskBinding'))
     assertSignedAsk(request.headers, request.address, pap.host.identity.publicKey)
   }
   unregisterCustomer()

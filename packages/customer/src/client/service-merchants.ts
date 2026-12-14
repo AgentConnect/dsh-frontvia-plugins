@@ -106,6 +106,8 @@ export function serviceMerchants(
     group.sites.push(site);
   }
   for (const flow of flows) {
+    // Ask transcripts live in chat. Only records with a service detail view belong here.
+    if (flowKind(flow) === "ask") continue;
     // A saved cart cannot restore a shopping entry the site has withdrawn.
     if (chatOnly.has(flow.siteId) && flowKind(flow) === "shopping") continue;
     const key = keys.get(flow.siteId);

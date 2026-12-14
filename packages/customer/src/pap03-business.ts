@@ -1,7 +1,7 @@
 import {measure} from "./action-progress.js";
 import {createHash} from 'node:crypto';
 import type {PapOperationsClient} from '@awiki/dsh-pap/product-api';
-import {Pap03Transport,PapRequestError,askSessionKey,storeProtocols,type StoreConnection} from './pap03-transport.js';
+import {Pap03Transport,PapRequestError,storeProtocols,type StoreConnection} from './pap03-transport.js';
 import type {PapPort,BusinessSite} from './pap-port.js';
 import {ASK_METHOD} from './ucp-ask.js';
 import {fail,PapError} from './state.js';
@@ -95,11 +95,10 @@ export class Pap03Business implements PapPort {
     signal?.throwIfAborted();
     await this.refresh();
     const {store}=this.current(ref);
-    const sessionKey=askSessionKey(this.publicState,store.companyRef);
-    const operationRef=await this.transport.askOperationRef(store);
+    const binding=await this.transport.askBinding(store);
     this.current(ref);
     signal?.throwIfAborted();
-    return {operationRef,sessionKey};
+    return binding;
   }
   async request(ref:string,method:string,params:unknown,signal?:AbortSignal){
     await this.refresh();const {store}=this.current(ref);
@@ -127,8 +126,13 @@ export class Pap03Business implements PapPort {
       }
       await this.refresh();
       this.current(ref);
-      if(method===ASK_METHOD && askSessionKey(this.publicState,store.companyRef)!==(params as {expectedSessionKey:string}).expectedSessionKey)
-        fail('UCP_ASK_SESSION_CHANGED');
+      if(method===ASK_METHOD) {
+        const current = await this.transport.askBinding(this.current(ref).store);
+        const expected = params as {expectedOperationRef:string;expectedSessionKey:string};
+        if(current.operationRef!==expected.expectedOperationRef) fail('UCP_ASK_ROUTE_CHANGED');
+        if(current.sessionKey!==expected.expectedSessionKey) fail('UCP_ASK_SESSION_CHANGED');
+        this.current(ref);
+      }
       return result;
     } catch(error){
       if(error instanceof PapRequestError){

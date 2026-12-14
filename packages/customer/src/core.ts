@@ -527,12 +527,8 @@ export class CustomerService {
         const partial = existing && this.pap.catalogWithoutBinding?.(f.connectionRef, f.storeId);
         if (existing && !askOnly(f) && (onlyAskAdvertised(site?.description?.methods) || partial)) {
           this.capabilitiesCache.clear();
-          const cap = await this.read(f, "capabilities.get");
-          const temporary = partial && cap.ucp === true && !cap.ucp_connection && !cap.legacyCompanyRef &&
-            cap.store_id === cap.ucpSyntheticStoreId && cap.store_id !== f.storeId;
-          const ask = cap.methods?.find((m:any) => m.method === ASK_METHOD && m.availability === "supported");
-          if ((!temporary && cap.ucpAskOnly !== true) || !ask || (policy.storeId && policy.storeId !== f.storeId))
-            fail("STORE_BINDING_MISMATCH");
+          if (policy.storeId && policy.storeId !== f.storeId) fail("STORE_BINDING_MISMATCH");
+          const ask = await this.verifyAskStore(f);
           return { ...modelData({
             sites: this.pap.sites(), connection: this.pap.status(c.connectionRef),
             capabilities: {store_id: f.storeId, methods: [ask]}, cartReady: false, purchaseReady: false,
@@ -868,12 +864,28 @@ export class CustomerService {
       this.shoppingTool(sessionId, flowId, name, args, callId, signal),
     );
   }
+  // Read live metadata without changing the cart, purchase binding or chat.
+  // A withdrawn store context can leave only a PAP company projection.
+  private async verifyAskStore(f: Flow, signal?: AbortSignal) {
+    const cap = await this.read(f, "capabilities.get", {}, signal);
+    const ask = cap?.methods?.find((m:any) => m.method === ASK_METHOD && m.availability === "supported");
+    if (!ask) fail("UCP_ASK_UNAVAILABLE");
+    const temporary = !cap.ucp_connection && !cap.legacyCompanyRef && cap.store_id === cap.ucpSyntheticStoreId &&
+      (cap.ucpAskOnly === true || (cap.ucp === true && this.pap.catalogWithoutBinding?.(f.connectionRef, f.storeId)));
+    if (!temporary && (cap.store_id !== f.storeId ||
+        (f.connection && canonical(f.connection) !== canonical(cap.ucp_connection)))) {
+      this.capabilitiesCache.clear();
+      fail("STORE_BINDING_MISMATCH");
+    }
+    return ask;
+  }
   private async ask(sessionId: string, flowId: string, query: string, ids: string[] | undefined, callId: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const f = this.flow(sessionId, flowId);
     this.policy(f);
     if (!this.pap.askBinding || !this.pap.sites().find(site => site.id === f.siteId)?.description?.methods.includes(ASK_METHOD))
       fail("UCP_ASK_UNAVAILABLE");
+    await this.verifyAskStore(f, signal);
     const state = f.ask ??= {};
     const invocationKey = digest(callId);
     const fingerprint = digest({ method: ASK_METHOD, query, ids: ids ?? [] });

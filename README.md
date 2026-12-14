@@ -66,7 +66,7 @@ pnpm build
 
 ## 本地试用 UCP Ask
 
-Ask 提供公开商品和政策问答。当前 npm 锁定的 PAP `0.2.3` 继续支持原有购物流程。试用 Ask 时使用已包含 `ask_business` 的本地 PAP 源码构建，并在隔离 DSH 测试 Profile 中沿用现有 `businessConsumers` 配置。
+Ask 提供公开商品和政策问答。当前 npm 锁定的 PAP `0.2.3` 继续支持原有购物流程。试用 Ask 时使用同时支持 `ask_business` 和 `askBinding` 的本地 PAP 源码构建，并在隔离 DSH 测试 Profile 中沿用现有 `businessConsumers` 配置。
 
 ```sh
 (cd /absolute/path/to/dsh-pap && npm ci && npm run build)
@@ -77,7 +77,7 @@ pnpm check
 
 在测试 Profile 的 PAP `ucpPlatformProfileUrl` 指向的平台 UCP 描述中，为 `2026-08-25` 添加 `ucp.services["dev.ucp.common"]` 的 REST 声明和 `ucp.capabilities["dev.ucp.common.ask"]` 的同版本声明。测试商家的 `/.well-known/ucp` 也须声明这两项，并在 Common REST 中提供同源 `endpoint`。现有购物能力继续使用各自的服务声明。
 
-用 `frontvia_connection` 连接已启用 Ask 的测试店铺，确认返回 `ucp.ask`。接着调用 `frontvia_ask`，传 `action: "ask"`、原 `flowId`、`query` 和可选 `product_ids`。同一聊天和店铺沿用返回的 `flowId` 续问。答复和相关链接来自商家。
+用 `frontvia_connection` 连接已启用 Ask 的测试店铺，确认返回 `ucp.ask`。接着调用 `frontvia_ask`，传 `action: "ask"`、原 `flowId`、`query` 和可选 `product_ids`。同一聊天和店铺沿用返回的 `flowId` 续问。答复和相关链接来自商家。Ask 记录在原聊天中查看。若店铺绑定不一致，Customer 会停止发送问题。若 PAP 改绑会话，用户需要重新提问，新问题不会携带旧会话。
 
 可用 Frontvia Core 的 `ecommerce/modules/commerce/tests/fixtures/buyer-ask-runtime.mts` 启动隔离 HTTPS 测试店铺，再用本仓库的 `node --import tsx tests/e2e/dsh/ucp-ask-local.mts /absolute/path/to/ready.json` 运行跨仓验证。`ready.json` 由测试店铺脚本生成。
 
