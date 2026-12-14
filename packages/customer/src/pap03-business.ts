@@ -1,8 +1,9 @@
 import {measure} from "./action-progress.js";
 import {createHash} from 'node:crypto';
 import type {PapOperationsClient} from '@awiki/dsh-pap/product-api';
-import {Pap03Transport,PapRequestError,storeProtocols,type StoreConnection} from './pap03-transport.js';
+import {Pap03Transport,PapRequestError,askSessionKey,storeProtocols,type StoreConnection} from './pap03-transport.js';
 import type {PapPort,BusinessSite} from './pap-port.js';
+import {ASK_METHOD} from './ucp-ask.js';
 import {fail,PapError} from './state.js';
 
 /** Small card-facing projection of the one public PAP client, with no own protocol state. */
@@ -86,14 +87,19 @@ export class Pap03Business implements PapPort {
   status(ref?:string){return [...this.connections.keys()].filter(r=>(!ref||r===ref)&&this.canAccess(r)).map(r=>{const {store}=this.current(r);return {connectionRef:r,siteId:store.domain,label:store.name,domain:store.domain,issuer:store.companyId,resource:store.companyId,signedIn:false,connected:true};});}
   identity(ref:string){const {store}=this.current(ref);return {issuer:store.companyId,resource:store.companyId,signedIn:false};}
   capabilityCacheKey(ref:string){const value=this.current(ref);return createHash('sha256').update(JSON.stringify([value.identity,value.store.companyRef,value.store.methods,this.catalogGeneration,this.publicState.sessions.filter((s:any)=>s.companyRef===value.store.companyRef)])).digest('hex');}
-  async askOperationRef(ref:string,signal?:AbortSignal){
+  catalogWithoutBinding(ref:string,storeId:string){
+    const {store}=this.current(ref);
+    return store.catalogOnly === true && store.companyRef !== storeId;
+  }
+  async askBinding(ref:string,signal?:AbortSignal){
     signal?.throwIfAborted();
     await this.refresh();
     const {store}=this.current(ref);
+    const sessionKey=askSessionKey(this.publicState,store.companyRef);
     const operationRef=await this.transport.askOperationRef(store);
     this.current(ref);
     signal?.throwIfAborted();
-    return operationRef;
+    return {operationRef,sessionKey};
   }
   async request(ref:string,method:string,params:unknown,signal?:AbortSignal){
     await this.refresh();const {store}=this.current(ref);
@@ -121,6 +127,8 @@ export class Pap03Business implements PapPort {
       }
       await this.refresh();
       this.current(ref);
+      if(method===ASK_METHOD && askSessionKey(this.publicState,store.companyRef)!==(params as {expectedSessionKey:string}).expectedSessionKey)
+        fail('UCP_ASK_SESSION_CHANGED');
       return result;
     } catch(error){
       if(error instanceof PapRequestError){

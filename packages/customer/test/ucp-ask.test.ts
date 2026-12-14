@@ -21,11 +21,14 @@ function fixture(available = true, shopping = true) {
   let loseNext = false;
   let replaceRoute = false;
   let identity = "first-owner";
+  let generation = 1;
+  let sessionRef = "session";
+  let rotateOnSend = false;
   const sdk: PapOperationsClient = {
     requestTimeoutMs: 1000,
     connect: async domain => ({ok: true, value: {company: merchants.find(merchant => merchant.domain === domain)}}),
     status: async () => ({ok: true, value: {state: "ready", identity: {did: identity}, companies: merchants,
-      sessions: merchants.map(({ companyRef }) => ({companyRef, connected: true}))}}),
+      sessions: merchants.map(({ companyRef }) => ({companyRef, connected: true, sessionRef: sessionRef + companyRef, generation}))}}),
     operations: async () => ({ok: true, value: merchants.flatMap(({ companyRef }) => [
       ...(legacyStore ? ["commerce.capabilities.get","commerce.products.search"].map(operationId =>
         ({companyRef, operationRef:operationId, operationId, channel:"openapi", method:"POST"})) : []),
@@ -47,6 +50,7 @@ function fixture(available = true, shopping = true) {
         default_context:{country:"CN",currency:"CNY",locale:"zh-CN"},
       }}};
       history.push(structuredClone(request));
+      if (rotateOnSend) { generation++; rotateOnSend = false; }
       assert.match(request.operationRef, /^(ask|new):shop-[12]$/);
       assert.match(request.idempotencyKey, /^[a-f0-9-]{36}$/);
       if (!replies.has(request.idempotencyKey)) replies.set(request.idempotencyKey, {
@@ -70,7 +74,10 @@ function fixture(available = true, shopping = true) {
     set: (key, value) => saved.set(key, structuredClone(value)),
     keys: prefix => [...saved.keys()].filter(key => key.startsWith(prefix)),
   });
-  return {history, replies, service, saved, enableCatalog: () => { shopping = true; }, legacy: (store: string) => { legacyStore = store; }, addShopping: (store: string) => { contextStore = store; }, loseReceipt: () => { loseNext = true; },
+  return {history, replies, service, saved,
+    renew: () => { generation++; }, replace: () => { sessionRef = "other"; },
+    rotateDuringRequest: () => { rotateOnSend = true; },
+    enableCatalog: () => { shopping = true; }, legacy: (store: string) => { legacyStore = store; }, addShopping: (store: string) => { contextStore = store; }, loseReceipt: () => { loseNext = true; },
     changeRoute: () => { replaceRoute = true; }, changeIdentity: () => { identity = "other-owner"; }};
 }
 
@@ -202,7 +209,7 @@ test("Common Ask preserves legacy shopping capabilities and dispatch after resta
     requestTimeoutMs: 1000,
     connect: async () => ({ok: true, value: {company}}),
     status: async () => ({ok: true, value: {state: "ready", identity: {did:"owner"}, companies:[company],
-      sessions:[{companyRef:"shop", connected:true}]}}),
+      sessions:[{companyRef:"shop", connected:true, sessionRef:"session", generation:1}]}}),
     operations: async () => ({ok:true, value:[
       ...methods.map(operationId => ({companyRef:"shop", method:"POST", channel:"openapi", operationId, operationRef:operationId})),
       {companyRef:"shop", method:"POST", channel:"ucp", operationId:"ask_business", operationRef:"ask"},
@@ -225,7 +232,7 @@ test("Common Ask preserves legacy shopping capabilities and dispatch after resta
     assert.deepEqual(result.result.data.business_profiles, [{id:"legacy"}]);
     assert.deepEqual(result.result.data.methods.map((m:any)=>m.method), [...methods, "ucp.ask"]);
     assert.deepEqual(await business.request(connectionRef, methods[1], {query:"mug"}), {result:{data:{items:["mug"]}}});
-    assert.equal(await business.askOperationRef(connectionRef), "ask");
+    assert.equal((await business.askBinding(connectionRef)).operationRef, "ask");
   }
   assert.deepEqual(calls, [methods[0], methods[1], methods[0], methods[1]]);
 })
@@ -373,4 +380,74 @@ test("new chats use rediscovered shopping capabilities even without a discovery 
   const chat = await service.connect("after", "first.example");
   assert.equal(chat.ui, undefined);
   assert.deepEqual(chat.capabilities.methods.map((m:any)=>m.method), ["ucp.ask"]);
+});
+
+test("Ask retries cannot cross a session replacement or renewal, even after restart", async () => {
+  for (const change of ["renew", "replace"] as const) {
+    for (const uncertain of [false, true]) {
+      const f = fixture();
+      const service = f.service();
+      const {flowId} = await service.connect("topic","first.example");
+      const ask = {action:"ask", flowId, query:"What material?"};
+      await service.tool("topic", "frontvia_ask", ask, "initial");
+      const follow = {...ask, query:"And the lid?"};
+      if (uncertain) f.loseReceipt();
+      const request = service.tool("topic","frontvia_ask",follow,"follow");
+      if (uncertain) await assert.rejects(request,{code:"PAP_REQUEST_UNCERTAIN"});
+      else await request;
+      f[change]();
+      const restart = f.service();
+      await assert.rejects(restart.tool("topic","frontvia_ask",follow,"follow"),{code:"UCP_ASK_SESSION_CHANGED"});
+      assert.equal(f.history.length, 2);
+      await restart.tool("topic","frontvia_ask",follow,"new");
+      assert.equal(f.history[2]!.body.conversation, undefined);
+      assert.notEqual(f.history[2]!.idempotencyKey,f.history[1]!.idempotencyKey);
+    }
+  }
+});
+
+test("a session renewed during Ask delivery cannot install the old conversation", async () => {
+  const f = fixture();
+  const service = f.service();
+  const {flowId} = await service.connect("topic","first.example");
+  const ask = {action:"ask", flowId, query:"What material?"};
+  f.rotateDuringRequest();
+  await assert.rejects(service.tool("topic","frontvia_ask",ask,"first"),{code:"UCP_ASK_SESSION_CHANGED"});
+  await service.tool("topic","frontvia_ask",ask,"new");
+  assert.equal(f.history[1]!.body.conversation, undefined);
+});
+
+test("withdrawing only real store metadata keeps Ask and the existing purchase binding", async () => {
+  const f = fixture();
+  f.legacy("physical");
+  const original = f.service();
+  const {flowId} = await original.connect("topic","first.example");
+  const ask = {action:"ask", flowId, query:"What material?"};
+  await original.tool("topic","frontvia_ask",ask,"initial");
+  const saved = f.saved.get(`flow:${flowId}`);
+  saved.cart = {id:"saved-cart"};
+  saved.order = {id:"saved-order"};
+  f.legacy("");
+  const service = f.service();
+  const chat = await service.connect("topic","first.example");
+  assert.equal(chat.flowId,flowId);
+  assert.equal(chat.ui,undefined);
+  assert.deepEqual(chat.capabilities.methods.map((m:any)=>m.method),["ucp.ask"]);
+  assert.equal(chat.cartReady,false);
+  assert.equal(chat.purchaseReady,false);
+  assert.equal(service.list("topic")[0]?.kind,"ask");
+  await service.tool("topic","frontvia_ask",{...ask,query:"And the lid?"},"second");
+  assert.deepEqual(f.history[1]!.body.conversation,{id:"server-1"});
+  const retained = service.flow("topic",flowId);
+  assert.equal(retained.storeId,"physical");
+  assert.equal(retained.cart.id,"saved-cart");
+  assert.equal(retained.order.id,"saved-order");
+  const fresh = await service.connect("fresh","first.example");
+  assert.equal(fresh.ui.card,"connection");
+  f.legacy("different");
+  await assert.rejects(service.connect("topic","first.example"),{code:"STORE_BINDING_MISMATCH"});
+  f.legacy("physical");
+  const restored = await service.connect("topic","first.example");
+  assert.equal(restored.flowId,flowId);
+  assert.equal(restored.ui.card,"connection");
 });

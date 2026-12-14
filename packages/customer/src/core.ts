@@ -108,8 +108,8 @@ export type Flow = {
   checkout?: any;
   ucpPurchase?: UcpPurchase;
   ask?: {
-    conversation?: AskConversation;
-    last?: { callId: string; operationRef: string; idempotencyKey: string; conversation?: AskConversation; issuedAt: number };
+    conversation?: AskConversation & { sessionKey: string };
+    last?: { callId: string; operationRef: string; sessionKey: string; idempotencyKey: string; conversation?: AskConversation; issuedAt: number };
   };
   order?: any;
   orders?: any;
@@ -269,7 +269,8 @@ export class CustomerService {
         flowId: f.id,
         sessionId: f.sessionId,
         siteId: f.siteId,
-        ...(askOnly(f) || chatSites.has(f.siteId) ? { kind: "ask" } : {}),
+        ...(askOnly(f) || chatSites.has(f.siteId) || this.pap.catalogWithoutBinding?.(f.connectionRef, f.storeId)
+          ? { kind: "ask" } : {}),
         updatedAt: f.updatedAt,
         pending: !!f.pending,
       }))
@@ -424,8 +425,11 @@ export class CustomerService {
       f.checkout = checkout;
     }
     if (bindStore || upgradeAsk || upgradeSyntheticStore) f.storeId = cap.store_id;
-    if (cap.store_id !== f.storeId)
+    if (cap.store_id !== f.storeId) {
+      // A rejected discovery must not mask restoration of the original store.
+      this.capabilitiesCache.clear();
       fail("STORE_BINDING_MISMATCH");
+    }
     if (cap.ucp_connection) {
       if (f.connection && canonical(f.connection) !== canonical(cap.ucp_connection))
         fail("CONNECTION_GENERATION_CHANGED");
@@ -520,14 +524,18 @@ export class CustomerService {
         if (f.connectionRef !== c.connectionRef) fail("IDENTITY_CHANGED");
         // Shopping can be withdrawn temporarily. Keep the real binding and all
         // buyer resources intact while continuing Ask under the same PAP owner.
-        if (existing && onlyAskAdvertised(site?.description?.methods) && !askOnly(f)) {
+        const partial = existing && this.pap.catalogWithoutBinding?.(f.connectionRef, f.storeId);
+        if (existing && !askOnly(f) && (onlyAskAdvertised(site?.description?.methods) || partial)) {
           this.capabilitiesCache.clear();
           const cap = await this.read(f, "capabilities.get");
-          if (cap.ucpAskOnly !== true || (policy.storeId && policy.storeId !== f.storeId))
+          const temporary = partial && cap.ucp === true && !cap.ucp_connection && !cap.legacyCompanyRef &&
+            cap.store_id === cap.ucpSyntheticStoreId && cap.store_id !== f.storeId;
+          const ask = cap.methods?.find((m:any) => m.method === ASK_METHOD && m.availability === "supported");
+          if ((!temporary && cap.ucpAskOnly !== true) || !ask || (policy.storeId && policy.storeId !== f.storeId))
             fail("STORE_BINDING_MISMATCH");
           return { ...modelData({
             sites: this.pap.sites(), connection: this.pap.status(c.connectionRef),
-            capabilities: cap, cartReady: false, purchaseReady: false,
+            capabilities: {store_id: f.storeId, methods: [ask]}, cartReady: false, purchaseReady: false,
           }), flowId: f.id };
         }
         await this.currentCapabilities(f, askOnly(f), !existing && !policy.storeId);
@@ -864,7 +872,7 @@ export class CustomerService {
     signal?.throwIfAborted();
     const f = this.flow(sessionId, flowId);
     this.policy(f);
-    if (!this.pap.askOperationRef || !this.pap.sites().find(site => site.id === f.siteId)?.description?.methods.includes(ASK_METHOD))
+    if (!this.pap.askBinding || !this.pap.sites().find(site => site.id === f.siteId)?.description?.methods.includes(ASK_METHOD))
       fail("UCP_ASK_UNAVAILABLE");
     const state = f.ask ??= {};
     const invocationKey = digest(callId);
@@ -876,11 +884,11 @@ export class CustomerService {
     if (last?.callId !== callId) {
       // A displaced turn cannot safely be replayed against the current conversation.
       if (prior) fail("UCP_ASK_CALL_SUPERSEDED");
-      const operationRef = await this.pap.askOperationRef(f.connectionRef, signal);
+      const {operationRef, sessionKey} = await this.pap.askBinding(f.connectionRef, signal);
       (f.invocations ??= {})[invocationKey] = fingerprint;
       last = state.last = {
-        callId, operationRef, idempotencyKey: randomUUID(), issuedAt: Date.now(),
-        ...(previous?.operationRef === operationRef && (!previous.expires_at || Date.parse(previous.expires_at) > Date.now())
+        callId, operationRef, sessionKey, idempotencyKey: randomUUID(), issuedAt: Date.now(),
+        ...(previous?.operationRef === operationRef && previous.sessionKey === sessionKey && (!previous.expires_at || Date.parse(previous.expires_at) > Date.now())
           ? { conversation: previous } : {}),
       };
       this.save(f);
@@ -889,10 +897,11 @@ export class CustomerService {
     if (!Number.isSafeInteger(last.issuedAt) || Date.now() - last.issuedAt >= 86400000 || Date.now() < last.issuedAt)
       fail("UCP_ASK_EXPIRED");
     const reply: AskResponse = await this.pap.request(f.connectionRef, ASK_METHOD, {
-      query, ids, expectedOperationRef: last.operationRef, idempotencyKey: last.idempotencyKey, conversation: last.conversation,
+      query, ids, expectedOperationRef: last.operationRef, expectedSessionKey: last.sessionKey,
+      idempotencyKey: last.idempotencyKey, conversation: last.conversation,
     }, signal);
     signal?.throwIfAborted();
-    state.conversation = reply.conversation;
+    state.conversation = reply.conversation && { ...reply.conversation, sessionKey: last.sessionKey };
     this.save(f);
     return { flowId, source: "merchant", untrusted: true, answer: reply.answer, links: reply.links,
       ...(reply.messages?.length ? { messages: reply.messages } : {}) };

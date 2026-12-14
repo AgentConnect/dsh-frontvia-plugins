@@ -101,3 +101,12 @@ test("Ask feedback shows all notices with the answer, or withholds it on unsuppo
   assert.equal(blocked.error, true);
   assert.equal(blocked.detail, undefined);
 });
+
+test("a replaced Ask session prompts a fresh question without exposing the previous reply", () => {
+  const feedback = summarizeToolResult("frontvia_ask", message({
+    error: {code: "UCP_ASK_SESSION_CHANGED"}, answer: "stale reply",
+  }));
+  assert.equal(feedback.error, true);
+  assert.match(feedback.title, /会话已更新.*重新提问/);
+  assert.equal(feedback.detail, undefined);
+});

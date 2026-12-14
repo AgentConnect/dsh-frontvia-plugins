@@ -34,6 +34,7 @@ export function summarizeToolResult(name: string, message: any): ToolSummary {
   const value = valueOf(message);
   if (value?.error || message?.isError || !value) {
     const errors: Record<string, string> = {
+      UCP_ASK_SESSION_CHANGED: "店铺会话已更新，请重新提问。",
       UCP_ASK_EXPIRED: "资料或会话已更新，请重新提问。",
       INVALID_UCP_ASK_RESPONSE: "无法完整展示商家答复，请联系店铺核实。",
       PERSONAL_LOGIN_REQUIRED: "请在公共 Identity/PAP 设置中选择身份并授权接入。",
