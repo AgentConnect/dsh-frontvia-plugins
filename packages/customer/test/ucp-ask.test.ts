@@ -572,3 +572,102 @@ test("enabling and disabling Ask is visible without rediscovery or a restart", a
   await service.tool("topic","frontvia_ask",args,"two");
   assert.equal(f.history.length,2);
 });
+
+test("a store verified by another chat supersedes the old store even after shopping disappears", async () => {
+  for (const bind of ["legacy","addShopping"] as const) {
+    for (const catalog of [false,true]) {
+      const f = fixture(true, catalog);
+      f[bind]("original");
+      const service = f.service();
+      const {flowId} = await service.connect("old","first.example");
+      const args = {action:"ask",flowId,query:"Which material?"};
+      await service.tool("old","frontvia_ask",args,"initial");
+      f.saved.get("flow:"+flowId).cart = {id:"keep"};
+      f[bind]("replacement");
+      const other = await service.connect("new","first.example");
+      assert.equal(other.capabilities.store_id, "replacement");
+      f[bind]("");
+      const restart = f.service();
+      await assert.rejects(restart.connect("old","first.example"), {code:"STORE_BINDING_MISMATCH"});
+      for (const key of ["initial","follow"])
+        await assert.rejects(restart.tool("old","frontvia_ask",args,key), {code:"STORE_BINDING_MISMATCH"});
+      assert.equal(f.history.length, 1);
+      await restart.tool("new","frontvia_ask",{...args,flowId:other.flowId},"different");
+      assert.equal(f.history[1]?.body.conversation, undefined);
+      f[bind]("original");
+      await restart.tool("old","frontvia_ask",args,"follow");
+      assert.deepEqual(f.history[2]?.body.conversation, {id:"server-1"});
+      assert.equal(restart.flow("old",flowId).cart.id, "keep");
+    }
+  }
+});
+
+test("a chat can ask through a temporary shopping upgrade without a manual reconnect", async () => {
+  for (const bind of ["legacy","addShopping"] as const) {
+    const f = fixture(true,false);
+    const service = f.service();
+    const {flowId} = await service.connect("topic","first.example");
+    const args = {action:"ask",flowId,query:"What material?"};
+    await service.tool("topic","frontvia_ask",args,"initial");
+    f[bind]("physical");
+    await service.tool("topic","frontvia_ask",args,"during");
+    assert.equal(service.flow("topic",flowId).storeId, "physical");
+    f[bind]("");
+    const restart = f.service();
+    assert.equal((await restart.connect("topic","first.example")).flowId,flowId);
+    await restart.tool("topic","frontvia_ask",args,"after");
+    assert.deepEqual(f.history.map(x=>x.body.conversation),[undefined,{id:"server-1"},{id:"server-2"}]);
+    f[bind]("replacement");
+    await assert.rejects(restart.tool("topic","frontvia_ask",args,"changed"),{code:"STORE_BINDING_MISMATCH"});
+    assert.equal(f.history.length,3);
+  }
+});
+
+test("an Ask-only chat cannot follow two successive stores discovered elsewhere", async () => {
+  const f = fixture(true,false);
+  const service = f.service();
+  const {flowId} = await service.connect("initial","first.example");
+  const args = {action:"ask",flowId,query:"Which material?"};
+  await service.tool("initial","frontvia_ask",args,"first");
+  f.addShopping("original");
+  await service.connect("other","first.example");
+  f.addShopping("replacement");
+  await service.connect("third","first.example");
+  const restart = f.service();
+  await assert.rejects(restart.tool("initial","frontvia_ask",args,"second"),{code:"STORE_BINDING_MISMATCH"});
+  await assert.rejects(restart.connect("initial","first.example"),{code:"STORE_BINDING_MISMATCH"});
+  f.addShopping("");
+  await assert.rejects(restart.tool("initial","frontvia_ask",args,"second"),{code:"STORE_BINDING_MISMATCH"});
+  assert.equal(f.history.length,1);
+});
+
+test("legacy connection generations learned by another chat survive withdrawal", async () => {
+  const f = fixture(true,true);
+  f.legacy("original");
+  f.legacyConnection(1);
+  const service = f.service();
+  const {flowId} = await service.connect("initial","first.example");
+  const args = {action:"ask",flowId,query:"Which material?"};
+  await service.tool("initial","frontvia_ask",args,"first");
+  f.legacyConnection(2);
+  await service.connect("next","first.example");
+  f.legacy("");
+  f.legacyConnection(0);
+  await assert.rejects(f.service().tool("initial","frontvia_ask",args,"second"),{code:"STORE_BINDING_MISMATCH"});
+  assert.equal(f.history.length,1);
+});
+
+test("an invalid legacy store cannot replace a temporary Ask binding", async () => {
+  const f = fixture(true,false);
+  const service = f.service();
+  const {flowId} = await service.connect("topic","first.example");
+  const args = {action:"ask",flowId,query:"What material?"};
+  await service.tool("topic","frontvia_ask",args,"first");
+  f.legacy("invalid/store");
+  await assert.rejects(service.tool("topic","frontvia_ask",args,"second"),{code:"STORE_BINDING_MISMATCH"});
+  assert.equal(f.history.length,1);
+  assert.equal(service.flow("topic",flowId).storeId,"shop-1");
+  f.legacy("physical");
+  await service.tool("topic","frontvia_ask",args,"second");
+  assert.deepEqual(f.history[1]?.body.conversation,{id:"server-1"});
+});
