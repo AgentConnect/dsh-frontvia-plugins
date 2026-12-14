@@ -365,6 +365,44 @@ export class CustomerService {
     )
       fail("METHOD_UNAVAILABLE");
   }
+  // A missing shopping projection cannot undo a previously observed change
+  // of store or connection. Persist only the rejection, never a partial cart.
+  private conflictKey(f: Flow) {
+    return "ask-conflict:" + digest([f.connectionRef, f.storeId, f.connection]);
+  }
+  private rejectBinding(f: Flow, code = "STORE_BINDING_MISMATCH"): never {
+    this.capabilitiesCache.clear();
+    if (f.storeId && f.capabilities?.store_id === f.storeId)
+      this.vault.set(this.conflictKey(f), true);
+    return fail(code);
+  }
+  private async selectedConnection(f: Flow, signal?: AbortSignal) {
+    const cap = f.capabilities;
+    const connections = cap.methods?.some(
+      (m: any) =>
+        m.method === "commerce.connections.list" &&
+        m.availability === "supported",
+    )
+      ? await this.read(f, "connections.list", {}, signal)
+      : [];
+    const entries = Array.isArray(connections)
+      ? connections
+      : (connections.items ?? connections.connections ?? []);
+    const selected =
+      entries.find((v: any) => v.current === true) ??
+      (entries.length === 1 ? entries[0] : undefined);
+    if (
+      selected &&
+      (typeof selected.connection_id !== "string" ||
+        !Number.isSafeInteger(selected.generation))
+    )
+      fail("CONNECTION_SELECTION_REQUIRED");
+    return selected ? { connection_id: selected.connection_id, generation: selected.generation } : undefined;
+  }
+  private temporaryBinding(f: Flow, cap: any) {
+    return !cap.ucp_connection && !cap.legacyCompanyRef && cap.store_id === cap.ucpSyntheticStoreId &&
+      (cap.ucpAskOnly === true || (cap.ucp === true && this.pap.catalogWithoutBinding?.(f.connectionRef, f.storeId)));
+  }
   private async currentCapabilities(f: Flow, fresh = false, bindStore = false) {
     if (fresh) this.catalogCache.clear();
     const key = this.pap.capabilityCacheKey?.(f.connectionRef);
@@ -389,7 +427,10 @@ export class CustomerService {
     const upgradeAsk = sameCompany && (askOnly(f) || catalogOnly) && !f.cart && !f.checkout && !f.ucpPurchase &&
       !f.quote && !f.order && !f.orders && !f.viewedOrder && !f.operation && !f.pending && !f.intent &&
       !f.delivery && !f.paymentQr && !Object.keys(f.commands).length;
-    if (configured && configured !== cap.store_id) fail("STORE_BINDING_MISMATCH");
+    if (configured && configured !== cap.store_id) {
+      if (!this.temporaryBinding(f, cap)) this.rejectBinding(f);
+      fail("STORE_BINDING_MISMATCH");
+    }
     if (!Array.isArray(cap.methods) || typeof cap.store_id !== "string" ||
         !/^[A-Za-z0-9_.:-]{1,128}$/.test(cap.store_id)) fail("STORE_BINDING_MISMATCH");
     const pending = f.pending ? f.commands[f.pending] : undefined;
@@ -426,13 +467,13 @@ export class CustomerService {
     }
     if (bindStore || upgradeAsk || upgradeSyntheticStore) f.storeId = cap.store_id;
     if (cap.store_id !== f.storeId) {
-      // A rejected discovery must not mask restoration of the original store.
+      if (!this.temporaryBinding(f, cap)) this.rejectBinding(f);
       this.capabilitiesCache.clear();
       fail("STORE_BINDING_MISMATCH");
     }
     if (cap.ucp_connection) {
       if (f.connection && canonical(f.connection) !== canonical(cap.ucp_connection))
-        fail("CONNECTION_GENERATION_CHANGED");
+        this.rejectBinding(f, "CONNECTION_GENERATION_CHANGED");
       if (!f.connection && !upgradeSyntheticStore && (f.cart || f.checkout || f.pending || f.intent?.token))
         fail("STORE_BINDING_MISMATCH");
       f.connection = cap.ucp_connection;
@@ -477,7 +518,7 @@ export class CustomerService {
     if (!sessionId || sessionId.length > 200) fail("SESSION_REQUIRED");
     // Public PAP restores local lifecycle state without reconnecting a Company.
     // Check chat ownership before explicit discovery or business reads.
-    await this.pap.refresh?.();
+    await this.pap.refresh?.(true);
     // A DSH chat retains its model context. Do not mix a second personal
     // account into a chat containing the first account's tool responses.
     for (const prefix of ["flow:", "consultation:"]) {
@@ -527,52 +568,30 @@ export class CustomerService {
         const partial = existing && this.pap.catalogWithoutBinding?.(f.connectionRef, f.storeId);
         if (existing && !askOnly(f) && (onlyAskAdvertised(site?.description?.methods) || partial)) {
           this.capabilitiesCache.clear();
-          if (policy.storeId && policy.storeId !== f.storeId) fail("STORE_BINDING_MISMATCH");
+          if (policy.storeId && policy.storeId !== f.storeId) this.rejectBinding(f);
           const ask = await this.verifyAskStore(f);
           return { ...modelData({
             sites: this.pap.sites(), connection: this.pap.status(c.connectionRef),
             capabilities: {store_id: f.storeId, methods: [ask]}, cartReady: false, purchaseReady: false,
           }), flowId: f.id };
         }
-        await this.currentCapabilities(f, askOnly(f), !existing && !policy.storeId);
+        const conflictKey = this.conflictKey(f);
+        const conflicted = this.vault.get<boolean>(conflictKey);
+        const checkStore = existing && site?.description?.methods.includes(ASK_METHOD);
+        await this.currentCapabilities(f, !!checkStore || conflicted || askOnly(f), !existing && !policy.storeId);
         const cap = f.capabilities;
         if (policy.storeId && cap.store_id !== policy.storeId)
           fail("STORE_BINDING_MISMATCH");
         f.capabilities = cap;
-        const connections = cap.methods?.some(
-          (m: any) =>
-            m.method === "commerce.connections.list" &&
-            m.availability === "supported",
-        )
-          ? await this.read(f, "connections.list")
-          : [];
-        const entries = Array.isArray(connections)
-          ? connections
-          : (connections.items ?? connections.connections ?? []);
-        const selected =
-          entries.find((v: any) => v.current === true) ??
-          (entries.length === 1 ? entries[0] : undefined);
-        if (
-          selected &&
-          (typeof selected.connection_id !== "string" ||
-            !Number.isSafeInteger(selected.generation))
-        )
-          fail("CONNECTION_SELECTION_REQUIRED");
-        if (
-          f.connection &&
-          selected &&
-          canonical(f.connection) !==
-            canonical({
-              connection_id: selected.connection_id,
-              generation: selected.generation,
-            })
-        )
-          fail("CONNECTION_GENERATION_CHANGED");
-        if (selected)
-          f.connection = {
-            connection_id: selected.connection_id,
-            generation: selected.generation,
-          };
+        const selected = await this.selectedConnection(f);
+        if (f.connection && selected && canonical(f.connection) !== canonical(selected))
+          this.rejectBinding(f, "CONNECTION_GENERATION_CHANGED");
+        if (conflicted) {
+          if (this.temporaryBinding(f, cap) || (f.connection && !selected && !cap.ucp_connection))
+            fail("STORE_BINDING_MISMATCH");
+          this.vault.set(conflictKey, false);
+        }
+        if (selected) f.connection = selected;
         this.save(f);
         const data = {
           sites: this.pap.sites(),
@@ -815,7 +834,7 @@ export class CustomerService {
     signal?: AbortSignal,
   ) {
     this.views.clear();
-    await this.pap.refresh?.();
+    await this.pap.refresh?.(name === "frontvia_ask" || name === "frontvia_connection");
     if ((name === "frontvia_consultation" || name === "frontvia_knowledge") && !this.consultation.owns(args.flowId)) {
       const parent=this.flow(sessionId,id.parse(args.flowId));
       const connected=await this.consultation.connect(sessionId,parent.siteId);
@@ -870,13 +889,17 @@ export class CustomerService {
     const cap = await this.read(f, "capabilities.get", {}, signal);
     const ask = cap?.methods?.find((m:any) => m.method === ASK_METHOD && m.availability === "supported");
     if (!ask) fail("UCP_ASK_UNAVAILABLE");
-    const temporary = !cap.ucp_connection && !cap.legacyCompanyRef && cap.store_id === cap.ucpSyntheticStoreId &&
-      (cap.ucpAskOnly === true || (cap.ucp === true && this.pap.catalogWithoutBinding?.(f.connectionRef, f.storeId)));
-    if (!temporary && (cap.store_id !== f.storeId ||
-        (f.connection && canonical(f.connection) !== canonical(cap.ucp_connection)))) {
-      this.capabilitiesCache.clear();
-      fail("STORE_BINDING_MISMATCH");
+    const key = this.conflictKey(f);
+    if (this.temporaryBinding(f, cap)) {
+      if (this.vault.get<boolean>(key)) fail("STORE_BINDING_MISMATCH");
+      return ask;
     }
+    if (cap.store_id !== f.storeId) this.rejectBinding(f);
+    if (f.connection) {
+      const live = cap.ucp_connection ?? await this.selectedConnection({...f, capabilities: cap}, signal);
+      if (!live || canonical(f.connection) !== canonical(live)) this.rejectBinding(f);
+    }
+    if (this.vault.get<boolean>(key)) this.vault.set(key, false);
     return ask;
   }
   private async ask(sessionId: string, flowId: string, query: string, ids: string[] | undefined, callId: string, signal?: AbortSignal) {

@@ -16,7 +16,8 @@ export class Pap03Business implements PapPort {
   private readinessError?:PapRequestError;
   private publicState:any={state:'unconfigured'};
   constructor(private readonly pap:PapOperationsClient){this.transport=new Pap03Transport(pap);}
-  async refresh(){
+  // PAP permissions can change without a new discovery generation.
+  async refresh(reloadOperations = false){
     this.readinessError=undefined;
     const result=await this.pap.status();
     if(!result.ok){this.epoch='';this.publicState={state:result.error.code};this.readinessError=new PapRequestError(result.error);return;}
@@ -24,7 +25,7 @@ export class Pap03Business implements PapPort {
     const state=result.value as any;this.publicState=state;
     this.epoch=state?.state==='ready'&&state.identity?createHash('sha256').update(JSON.stringify(state.identity)).digest('hex'):'';
     const generation=JSON.stringify((state?.companies??[]).map((c:any)=>[c.companyRef,c.discoveryGeneration]));
-    if(this.epoch&&(previous!==this.epoch||generation!==this.catalogGeneration||!this.connections.size)){
+    if(this.epoch&&(reloadOperations||previous!==this.epoch||generation!==this.catalogGeneration||!this.connections.size)){
       const catalog=await this.pap.operations();
       if(!catalog.ok){this.epoch='';this.publicState={state:catalog.error.code};this.readinessError=new PapRequestError(catalog.error);return;}
       const operations=Array.isArray(catalog.value)?catalog.value:[];

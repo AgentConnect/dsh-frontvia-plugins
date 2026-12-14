@@ -19,6 +19,10 @@ function fixture(available = true, shopping = true) {
   const replies = new Map<string, unknown>();
   let contextStore = "";
   let legacyStore = "";
+  let legacyGeneration = 0;
+  let blocked = false;
+  const methods = () => ["commerce.capabilities.get","commerce.products.search",
+    ...(legacyGeneration ? ["commerce.connections.list"] : [])];
   let loseNext = false;
   let replaceRoute = false;
   let identity = "first-owner";
@@ -32,20 +36,22 @@ function fixture(available = true, shopping = true) {
     status: async () => ({ok: true, value: {state: "ready", identity: {did: identity}, companies: merchants,
       sessions: merchants.flatMap(({ companyRef }) => ["A","B"].map(key => ({companyRef, connected: true, sessionRef: sessionRef + companyRef + key, generation})))}}),
     operations: async () => ({ok: true, value: merchants.flatMap(({ companyRef }) => [
-      ...(legacyStore ? ["commerce.capabilities.get","commerce.products.search"].map(operationId =>
+      ...(legacyStore ? methods().map(operationId =>
         ({companyRef, operationRef:operationId, operationId, channel:"openapi", method:"POST"})) : []),
       ...(contextStore ? [{companyRef, operationRef: `context:${companyRef}`, operationId: "get_store_context", channel: "ucp", method: "GET"}] : []),
       ...(shopping || contextStore ? [{companyRef, operationRef: `search:${companyRef}`, operationId: "search_catalog", channel: "ucp", method: "POST"}] : []),
       {companyRef, operationRef: `common:${companyRef}`, operationId: "other_common", channel: "ucp", method: "GET"},
       {companyRef, operationRef: `old:${companyRef}`, operationId: "consultation.messages.submit", channel: "openapi", method: "POST"},
       {companyRef, operationRef: `lookalike:${companyRef}`, operationId: "ask_business", channel: "openapi", method: "POST"},
-      ...(available ? [{companyRef, operationRef: `${replaceRoute ? "new" : "ask"}:${companyRef}`, operationId: "ask_business", channel: "ucp", method: "POST", askBinding: createHash("sha256").update([companyRef,sessionRef,generation,selected].join("/")).digest("hex")}] : []),
+      ...(available ? [{companyRef, operationRef: `${replaceRoute ? "new" : "ask"}:${companyRef}`, operationId: "ask_business", channel: "ucp", method: "POST", blocked, askBinding: createHash("sha256").update([companyRef,sessionRef,generation,selected].join("/")).digest("hex")}] : []),
     ])}),
     request: async value => {
       const request = value as typeof history[number];
       if (request.operationRef === "commerce.capabilities.get") return {ok:true,value:{status:200,
-        body:{result:{data:{store_id:legacyStore,methods:["commerce.capabilities.get","commerce.products.search"]
+        body:{result:{data:{store_id:legacyStore,methods:methods()
           .map(method => ({method, availability:"supported"}))}}}}};
+      if (request.operationRef === "commerce.connections.list") return {ok:true,value:{status:200,
+        body:{result:{data:{items:[{connection_id:"native",generation:legacyGeneration,current:true}]}}}}};
       if (request.operationRef.startsWith("context:")) return {ok:true,value:{status:200,body:{
         ucp:{version,status:"success",capabilities:{"com.frontvia.shopping.store_context":[{version}]}},
         store_id:contextStore, connection:{connection_id:"native",generation:1},
@@ -79,6 +85,8 @@ function fixture(available = true, shopping = true) {
     keys: prefix => [...saved.keys()].filter(key => key.startsWith(prefix)),
   });
   return {history, replies, service, saved,
+    block: (value:boolean) => { blocked = value; },
+    legacyConnection: (value:number) => { legacyGeneration = value; },
     switchBinding: () => { selected = "B"; },
     renew: () => { generation++; }, replace: () => { sessionRef = "other"; },
     rotateDuringRequest: () => { rotateOnSend = true; },
@@ -490,4 +498,77 @@ test("Ask cannot retry after PAP switches the operation between two unchanged li
   await restart.tool("topic","frontvia_ask",args,"two");
   assert.equal(f.history[1]!.body.conversation,undefined);
   assert.notEqual(f.history[0]!.idempotencyKey,f.history[1]!.idempotencyKey);
+});
+
+test("a known store conflict survives restart and subsequent loss of binding metadata", async () => {
+  for (const change of ["legacy","addShopping"] as const) {
+    for (const catalog of [false,true]) for (const viaAsk of [false,true]) {
+      const f = fixture(true, catalog);
+      f[change]("original");
+      const service = f.service();
+      const {flowId} = await service.connect("topic","first.example");
+      const args = {action:"ask",flowId,query:"Which material?"};
+      await service.tool("topic","frontvia_ask",args,"first");
+      f[change]("replacement");
+      const changed = f.service();
+      await assert.rejects(viaAsk ? changed.tool("topic","frontvia_ask",args,"second") :
+        changed.connect("topic","first.example"),{code:"STORE_BINDING_MISMATCH"});
+      f[change]("");
+      const restart = f.service();
+      await assert.rejects(restart.connect("topic","first.example"),{code:"STORE_BINDING_MISMATCH"});
+      for (const key of ["first","second"])
+        await assert.rejects(restart.tool("topic","frontvia_ask",args,key),{code:"STORE_BINDING_MISMATCH"});
+      assert.equal(f.history.length,1);
+      f[change]("original");
+      const restored = f.service();
+      assert.equal((await restored.connect("topic","first.example")).flowId, flowId);
+      await restored.tool("topic","frontvia_ask",args,"second");
+      assert.deepEqual(f.history[1]!.body.conversation,{id:"server-1"});
+      f[change]("");
+      await f.service().tool("topic","frontvia_ask",args,"third");
+      assert.equal(f.history.length,3);
+    }
+  }
+});
+
+test("Ask verifies a legacy connection against the current list with or without UCP catalog", async () => {
+  for (const catalog of [false,true]) {
+    const f = fixture(true, catalog);
+    f.legacy("original");
+    f.legacyConnection(1);
+    const service = f.service();
+    const {flowId} = await service.connect("topic","first.example");
+    const args = {action:"ask",flowId,query:"Which material?"};
+    await service.tool("topic","frontvia_ask",args,"first");
+    f.legacyConnection(2);
+    await assert.rejects(service.tool("topic","frontvia_ask",args,"next"),{code:"STORE_BINDING_MISMATCH"});
+    f.legacyConnection(0);
+    await assert.rejects(service.tool("topic","frontvia_ask",args,"next"),{code:"STORE_BINDING_MISMATCH"});
+    assert.equal(f.history.length,1);
+    f.legacyConnection(1);
+    await service.tool("topic","frontvia_ask",args,"next");
+    assert.deepEqual(f.history[1]!.body.conversation,{id:"server-1"});
+  }
+});
+
+test("enabling and disabling Ask is visible without rediscovery or a restart", async () => {
+  const f = fixture();
+  f.block(true);
+  const service = f.service();
+  const {flowId} = await service.connect("topic","first.example");
+  const args = {action:"ask",flowId,query:"What material?"};
+  const status = async () => (await service.tool("topic","frontvia_connection",{action:"status"},"status"))
+    .sites[0].description.methods.includes("ucp.ask");
+  assert.equal(await status(), false);
+  f.block(false);
+  await service.tool("topic","frontvia_ask",args,"one");
+  assert.equal(await status(), true);
+  f.block(true);
+  assert.equal(await status(), false);
+  await assert.rejects(service.tool("topic","frontvia_ask",args,"two"),{code:"UCP_ASK_UNAVAILABLE"});
+  assert.equal(f.history.length,1);
+  f.block(false);
+  assert.equal(await status(), true);
+  await service.tool("topic","frontvia_ask",args,"two");
+  assert.equal(f.history.length,2);
 });
