@@ -20,6 +20,7 @@ function fixture(available = true, shopping = true) {
   let contextStore = "";
   let legacyStore = "";
   let legacyGeneration = 0;
+  let legacyResponse: Record<string,unknown> | undefined;
   let blocked = false;
   const methods = () => ["commerce.capabilities.get","commerce.products.search",
     ...(legacyGeneration ? ["commerce.connections.list"] : [])];
@@ -47,6 +48,8 @@ function fixture(available = true, shopping = true) {
     ])}),
     request: async value => {
       const request = value as typeof history[number];
+      if (request.operationRef === "commerce.capabilities.get" && legacyResponse)
+        return {ok:true,value:{status:200,body:legacyResponse}};
       if (request.operationRef === "commerce.capabilities.get") return {ok:true,value:{status:200,
         body:{result:{data:{store_id:legacyStore,methods:methods()
           .map(method => ({method, availability:"supported"}))}}}}};
@@ -86,6 +89,7 @@ function fixture(available = true, shopping = true) {
   });
   return {history, replies, service, saved,
     block: (value:boolean) => { blocked = value; },
+    metadata: (value?:Record<string,unknown>) => { legacyResponse = value; },
     legacyConnection: (value:number) => { legacyGeneration = value; },
     switchBinding: () => { selected = "B"; },
     renew: () => { generation++; }, replace: () => { sessionRef = "other"; },
@@ -669,5 +673,51 @@ test("an invalid legacy store cannot replace a temporary Ask binding", async () 
   assert.equal(service.flow("topic",flowId).storeId,"shop-1");
   f.legacy("physical");
   await service.tool("topic","frontvia_ask",args,"second");
+  assert.deepEqual(f.history[1]?.body.conversation,{id:"server-1"});
+});
+
+test("catalog-only chats cannot adopt a replacement legacy store on reconnect", async () => {
+  for (const viaConnect of [true,false]) {
+    const f = fixture(true,true);
+    const service = f.service();
+    const {flowId} = await service.connect("old","first.example");
+    const args = {action:"ask",flowId,query:"What material?"};
+    await service.tool("old","frontvia_ask",args,"first");
+    f.legacy("original");
+    await service.connect("other","first.example");
+    f.legacy("replacement");
+    await service.connect("new","first.example");
+    const restored = f.service();
+    await assert.rejects(viaConnect ? restored.connect("old","first.example") :
+      restored.tool("old","frontvia_ask",args,"second"), {code:"STORE_BINDING_MISMATCH"});
+    assert.equal(restored.flow("old",flowId).storeId,"shop-1");
+    assert.equal(f.history.length,1);
+    f.legacy("original");
+    await restored.connect("old","first.example");
+    await restored.tool("old","frontvia_ask",args,"second");
+    assert.deepEqual(f.history[1]?.body.conversation,{id:"server-1"});
+  }
+});
+
+test("an advertised legacy metadata failure cannot downgrade an existing binding to catalog-only", async () => {
+  const f = fixture(true,true);
+  f.legacy("physical");
+  const service = f.service();
+  const {flowId} = await service.connect("topic","first.example");
+  const args = {action:"ask",flowId,query:"Which material?"};
+  await service.tool("topic","frontvia_ask",args,"first");
+  for (const invalid of [{error:{code:-1}},{result:{}},{result:{data:{methods:[]}}},
+      {result:{data:{store_id:"physical"}}},{result:{data:{store_id:"physical",methods:{}}}},
+      {error:{code:-1},result:{data:{store_id:"physical",methods:[]}}}]) {
+    f.metadata(invalid);
+    const restart = f.service();
+    await assert.rejects(restart.tool("topic","frontvia_ask",args,"second"),{code:"STORE_BINDING_MISMATCH"});
+    await assert.rejects(restart.connect("topic","first.example"),{code:"STORE_BINDING_MISMATCH"});
+    assert.equal(restart.flow("topic",flowId).storeId,"physical");
+    assert.equal(f.history.length,1);
+  }
+  f.metadata();
+  f.legacy("");
+  await f.service().tool("topic","frontvia_ask",args,"second");
   assert.deepEqual(f.history[1]?.body.conversation,{id:"server-1"});
 });

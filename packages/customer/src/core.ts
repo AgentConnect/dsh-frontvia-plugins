@@ -443,12 +443,12 @@ export class CustomerService {
     this.recordStore(f, cap);
     return cap;
   }
-  private checkKnownStore(f: Flow) {
+  private checkKnownStore(f: Flow, candidate?: string) {
     const known = this.knownStore(f);
     const temporary = askOnly(f) || (f.capabilities && this.temporaryBinding(f.capabilities));
     // Chats started before the first real discovery can adopt that store only.
     const expected = temporary ? f.ask?.storeId ?? (f.ask?.last ? known?.firstStoreId : undefined) : f.storeId;
-    if (known && ((expected && known.storeId !== expected) ||
+    if (known && ((candidate && known.storeId !== candidate) || (expected && known.storeId !== expected) ||
         (f.connection && known.connection && digest(f.connection) !== known.connection)))
       fail("STORE_BINDING_MISMATCH");
     return known?.storeId;
@@ -466,7 +466,9 @@ export class CustomerService {
     const sameSyntheticId = cap.ucp_connection && f.storeId === cap.ucpSyntheticStoreId && !f.connection;
     const syntheticStore = sameSyntheticId && f.capabilities?.ucp === true && !f.capabilities.ucp_connection;
     const upgradeAsk = this.canAdoptStore(f, cap);
-    if (f.ask && (askOnly(f) || syntheticStore)) this.checkKnownStore(f);
+    // Check the old flow before either Store Context or legacy discovery replaces its ID.
+    if (f.ask && (askOnly(f) || syntheticStore || upgradeAsk))
+      this.checkKnownStore(f, this.temporaryBinding(cap) ? undefined : cap.store_id);
     if (configured && configured !== cap.store_id) {
       if (!this.temporaryBinding(cap)) this.rejectBinding(f);
       fail("STORE_BINDING_MISMATCH");
@@ -939,7 +941,7 @@ export class CustomerService {
     const configured = this.config.sites.find(site => site.siteId === f.siteId)?.storeId;
     if (configured && configured !== cap.store_id) this.rejectBinding(f);
     const upgrade = this.canAdoptStore(f, cap);
-    if (upgrade) this.checkKnownStore(f);
+    if (upgrade) this.checkKnownStore(f, cap.store_id);
     if (!upgrade && cap.store_id !== f.storeId) this.rejectBinding(f);
     const live = cap.ucp_connection ?? await this.selectedConnection({...f, capabilities: cap}, signal);
     if (live) this.recordStore(f, cap, live);

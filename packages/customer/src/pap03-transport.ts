@@ -158,14 +158,17 @@ export class Pap03Transport {
       if(contexts.length===1) {
         const response=await this.send({operationRef:contexts[0]!.operationRef},signal);
         data=storeContext(response.body);
-      } else if(legacy.length===1) {
+      } else if(legacy.length) {
+        // Only the absence of a metadata route permits a catalog-only binding.
+        if(legacy.length!==1)throw new PapError('STORE_BINDING_MISMATCH');
         const response=await this.send({operationRef:legacy[0]!.operationRef},signal);
-        const metadata=(response.body as any)?.result?.data;
-        if(metadata && typeof metadata.store_id==='string'){
-          data={store_id:metadata.store_id,default_context:metadata.default_context,methods:metadata.methods,
-            legacyCompanyRef:store.companyRef};
-          hasLegacyMetadata=true;
-        }
+        const body=response.body as any;
+        const metadata=body?.result?.data;
+        if(body?.error!=null || typeof metadata?.store_id!=='string' || !Array.isArray(metadata.methods))
+          throw new PapError('STORE_BINDING_MISMATCH');
+        data={store_id:metadata.store_id,default_context:metadata.default_context,methods:metadata.methods,
+          legacyCompanyRef:store.companyRef};
+        hasLegacyMetadata=true;
       }
       const available=contexts.length||hasLegacyMetadata?ucpMethods:
         ucpMethods.filter(method=>/^commerce\.(products|variants)\./.test(method));
