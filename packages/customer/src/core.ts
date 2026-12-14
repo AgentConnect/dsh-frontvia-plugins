@@ -946,9 +946,13 @@ export class CustomerService {
     const live = cap.ucp_connection ?? await this.selectedConnection({...f, capabilities: cap}, signal);
     if (live) this.recordStore(f, cap, live);
     if (f.connection && (!live || canonical(f.connection) !== canonical(live))) this.rejectBinding(f);
-    if (upgrade) {
-      f.storeId = cap.store_id;
-      f.capabilities = cap;
+    // A real store can start advertising its connection after connect().
+    // Persist that first generation before sending even an uncertain Ask.
+    if (upgrade || (!f.connection && live)) {
+      if (upgrade) {
+        f.storeId = cap.store_id;
+        f.capabilities = cap;
+      }
       f.connection = live ?? null;
       this.save(f);
     }

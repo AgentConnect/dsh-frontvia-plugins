@@ -721,3 +721,25 @@ test("an advertised legacy metadata failure cannot downgrade an existing binding
   await f.service().tool("topic","frontvia_ask",args,"second");
   assert.deepEqual(f.history[1]?.body.conversation,{id:"server-1"});
 });
+
+for (const catalog of [false,true]) for (const retry of [false,true]) test(
+  'Ask pins a late connection before dispatch, catalog='+catalog+' retry='+retry, async () => {
+    const f = fixture(true,catalog);
+    f.legacy("physical");
+    const {flowId} = await f.service().connect("topic","first.example");
+    const ask = (id:string) => f.service().tool("topic","frontvia_ask",
+      {action:"ask",flowId,query:"Which material?"},id);
+    f.legacyConnection(1);
+    if (retry) {
+      f.loseReceipt();
+      await assert.rejects(ask("first"),{code:"PAP_REQUEST_UNCERTAIN"});
+    } else await ask("first");
+    const turn = retry ? "first" : "next";
+    f.legacyConnection(2);
+    await assert.rejects(ask(turn),{code:"STORE_BINDING_MISMATCH"});
+    assert.equal(f.history.length,1);
+    f.legacyConnection(1);
+    await ask(turn);
+    if (retry) assert.deepEqual(f.history[1],f.history[0]);
+    else assert.deepEqual(f.history[1]?.body.conversation,{id:"server-1"});
+  });
