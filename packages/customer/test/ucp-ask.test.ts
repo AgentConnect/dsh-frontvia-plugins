@@ -286,16 +286,23 @@ test("Only empty legacy Ask flows can adopt the same merchant's new Store Contex
   }
 });
 
-test("Ask adopts a legacy store behind UCP catalog without Store Context only for an empty flow", async () => {
+for (const staged of [false, true]) test(
+  `Ask adopts a legacy store behind UCP catalog only for an empty flow (staged=${staged})`, async () => {
   for (const hasCart of [false, true]) {
     const f = fixture(true, false);
     const service = f.service();
     const {flowId} = await service.connect("topic", "first.example");
     const ask = {action:"ask", flowId, query:"What is the material?"};
     await service.tool("topic", "frontvia_ask", ask, "initial");
+    f.enableCatalog();
+    if (staged) {
+      const catalog = await service.connect("topic", "first.example");
+      assert.equal(catalog.flowId, flowId);
+      assert.equal(catalog.capabilities.store_id, "shop-1");
+      assert.ok(catalog.capabilities.methods.some((m:any) => m.method === "commerce.products.search"));
+    }
     if (hasCart) f.saved.get(`flow:${flowId}`).cart = {id:"existing"};
     f.legacy("physical");
-    f.enableCatalog();
     const restart = f.service();
     const reconnect = restart.connect("topic", "first.example");
     if (hasCart) {

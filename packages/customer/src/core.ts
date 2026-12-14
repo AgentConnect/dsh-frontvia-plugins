@@ -380,7 +380,12 @@ export class CustomerService {
     const sameCompany = (sameSyntheticId && cap.ucp === true) ||
       (!cap.ucp_connection && cap.legacyCompanyRef === f.storeId &&
         (!cap.ucp || cap.ucpSyntheticStoreId === f.storeId));
-    const upgradeAsk = sameCompany && askOnly(f) && !f.cart && !f.checkout && !f.ucpPurchase &&
+    // Catalog search may arrive before the real store ID. Only the temporary
+    // company binding can be replaced, even if discovery happens in stages.
+    const catalogOnly = f.capabilities?.ucp === true && !f.connection && !f.capabilities.ucp_connection &&
+      !f.capabilities.legacyCompanyRef && f.capabilities.store_id === f.storeId &&
+      f.capabilities.ucpSyntheticStoreId === f.storeId;
+    const upgradeAsk = sameCompany && (askOnly(f) || catalogOnly) && !f.cart && !f.checkout && !f.ucpPurchase &&
       !f.quote && !f.order && !f.orders && !f.viewedOrder && !f.operation && !f.pending && !f.intent &&
       !f.delivery && !f.paymentQr && !Object.keys(f.commands).length;
     if (configured && configured !== cap.store_id) fail("STORE_BINDING_MISMATCH");
