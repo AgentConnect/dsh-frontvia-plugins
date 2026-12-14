@@ -378,7 +378,8 @@ export class CustomerService {
     const syntheticStore = sameSyntheticId && f.capabilities?.ucp === true && !f.capabilities.ucp_connection;
     // A chat can adopt its own newly discovered store, never move commerce state.
     const sameCompany = (sameSyntheticId && cap.ucp === true) ||
-      (!cap.ucp && !cap.ucp_connection && cap.legacyCompanyRef === f.storeId);
+      (!cap.ucp_connection && cap.legacyCompanyRef === f.storeId &&
+        (!cap.ucp || cap.ucpSyntheticStoreId === f.storeId));
     const upgradeAsk = sameCompany && askOnly(f) && !f.cart && !f.checkout && !f.ucpPurchase &&
       !f.quote && !f.order && !f.orders && !f.viewedOrder && !f.operation && !f.pending && !f.intent &&
       !f.delivery && !f.paymentQr && !Object.keys(f.commands).length;

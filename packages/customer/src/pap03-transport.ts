@@ -153,7 +153,8 @@ export class Pap03Transport {
         const response=await this.send({operationRef:legacy[0]!.operationRef},signal);
         const metadata=(response.body as any)?.result?.data;
         if(metadata && typeof metadata.store_id==='string'){
-          data={store_id:metadata.store_id,default_context:metadata.default_context,methods:metadata.methods};
+          data={store_id:metadata.store_id,default_context:metadata.default_context,methods:metadata.methods,
+            legacyCompanyRef:store.companyRef};
           hasLegacyMetadata=true;
         }
       }

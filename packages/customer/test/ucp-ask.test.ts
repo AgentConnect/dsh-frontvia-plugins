@@ -70,7 +70,7 @@ function fixture(available = true, shopping = true) {
     set: (key, value) => saved.set(key, structuredClone(value)),
     keys: prefix => [...saved.keys()].filter(key => key.startsWith(prefix)),
   });
-  return {history, replies, service, saved, legacy: (store: string) => { legacyStore = store; }, addShopping: (store: string) => { contextStore = store; }, loseReceipt: () => { loseNext = true; },
+  return {history, replies, service, saved, enableCatalog: () => { shopping = true; }, legacy: (store: string) => { legacyStore = store; }, addShopping: (store: string) => { contextStore = store; }, loseReceipt: () => { loseNext = true; },
     changeRoute: () => { replaceRoute = true; }, changeIdentity: () => { identity = "other-owner"; }};
 }
 
@@ -283,6 +283,34 @@ test("Only empty legacy Ask flows can adopt the same merchant's new Store Contex
       assert.equal((await reconnect).flowId, flowId);
       assert.equal(restart.flow("topic", flowId).storeId, "physical");
     }
+  }
+});
+
+test("Ask adopts a legacy store behind UCP catalog without Store Context only for an empty flow", async () => {
+  for (const hasCart of [false, true]) {
+    const f = fixture(true, false);
+    const service = f.service();
+    const {flowId} = await service.connect("topic", "first.example");
+    const ask = {action:"ask", flowId, query:"What is the material?"};
+    await service.tool("topic", "frontvia_ask", ask, "initial");
+    if (hasCart) f.saved.get(`flow:${flowId}`).cart = {id:"existing"};
+    f.legacy("physical");
+    f.enableCatalog();
+    const restart = f.service();
+    const reconnect = restart.connect("topic", "first.example");
+    if (hasCart) {
+      await assert.rejects(reconnect, {code:"STORE_BINDING_MISMATCH"});
+      assert.equal(restart.flow("topic", flowId).cart.id, "existing");
+      continue;
+    }
+    const upgraded = await reconnect;
+    assert.equal(upgraded.flowId, flowId);
+    assert.equal(upgraded.capabilities.store_id, "physical");
+    assert.ok(upgraded.capabilities.methods.some((m:any) => m.method === "commerce.products.search"));
+    await restart.tool("topic", "frontvia_ask", {...ask, query:"And the lid?"}, "second");
+    assert.deepEqual(f.history[1]?.body.conversation, {id:"server-1"});
+    f.legacy("different");
+    await assert.rejects(f.service().connect("topic", "first.example"), {code:"STORE_BINDING_MISMATCH"});
   }
 });
 
