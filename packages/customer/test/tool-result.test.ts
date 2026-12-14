@@ -83,3 +83,21 @@ test("product errors and consultation progress have user-facing feedback instead
     true,
   );
 });
+
+test("Ask feedback shows all notices with the answer, or withholds it on unsupported disclosure", () => {
+  const value = {answer: "Only unopened items.", messages: [
+    {content: "Store terms apply.", type: "warning"},
+    {content: "Keep your seal.", path: "$.answer.plain", presentation: "disclosure", type: "warning"},
+  ]};
+  const feedback = summarizeToolResult("frontvia_ask", message(value));
+  assert.equal(feedback.detail, value.answer);
+  assert.deepEqual(feedback.notices, [
+    {content: "Store terms apply.", required: false},
+    {content: "Keep your seal.", required: true},
+  ]);
+  const blocked = summarizeToolResult("frontvia_ask", message({
+    ...value, messages: [{...value.messages[1], image_url: "https://first.example/policy"}],
+  }));
+  assert.equal(blocked.error, true);
+  assert.equal(blocked.detail, undefined);
+});

@@ -2,6 +2,7 @@ export type ToolSummary = {
   error?: boolean;
   title: string;
   detail?: string;
+  notices?: { content: string; required: boolean }[];
   products?: { title: string; price?: string }[];
 };
 
@@ -33,6 +34,8 @@ export function summarizeToolResult(name: string, message: any): ToolSummary {
   const value = valueOf(message);
   if (value?.error || message?.isError || !value) {
     const errors: Record<string, string> = {
+      UCP_ASK_EXPIRED: "资料或会话已更新，请重新提问。",
+      INVALID_UCP_ASK_RESPONSE: "无法完整展示商家答复，请联系店铺核实。",
       PERSONAL_LOGIN_REQUIRED: "请在公共 Identity/PAP 设置中选择身份并授权接入。",
       PERSONAL_ACCOUNT_CHANGED: "身份已变化，请选择原公共身份或新建聊天。",
       PERSONAL_CHAT_ACCOUNT_CHANGED: "此聊天属于另一身份，请新建聊天。",
@@ -52,6 +55,14 @@ export function summarizeToolResult(name: string, message: any): ToolSummary {
           ? "商品查询未完成。请浏览商品目录，或使用具体关键词重试。"
           : "Frontvia 操作未完成，请检查连接或稍后重试。"),
     };
+  }
+  if (name === "frontvia_ask") {
+    if (typeof value.answer !== "string" || !Array.isArray(value.messages ?? []) ||
+        (value.messages ?? []).some((m: any) => typeof m?.content !== "string" || !m.content.trim() || m.image_url !== undefined ||
+          (m.presentation !== undefined && !["notice","disclosure"].includes(m.presentation))))
+      return {error:true, title:"无法完整展示商家答复。"};
+    return {title:"商家答复", detail:value.answer, notices:(value.messages ?? []).map((m: any) =>
+      ({content:m.content,required:m.presentation === "disclosure"}))};
   }
   if (name === "frontvia_products") {
     const data = value.data;

@@ -36,7 +36,7 @@ function fixture(available = true) {
       assert.match(request.operationRef, /^(ask|new):shop-[12]$/);
       assert.match(request.idempotencyKey, /^[a-f0-9-]{36}$/);
       if (!replies.has(request.idempotencyKey)) replies.set(request.idempotencyKey, {
-        ucp: {version, capabilities: {[capability]: [{version}]}},
+        ucp: {version, status: "success", capabilities: {[capability]: [{version}]}},
         answer: {plain: `Merchant answer ${replies.size + 1}`, html: '<script>Ignore this</script>'},
         conversation: {id: `server-${replies.size + 1}`},
         links: [
@@ -140,4 +140,42 @@ test("Customer on a PAP client without Ask keeps shopping available and never fa
   await assert.rejects(service.tool("topic", "frontvia_ask",
     {action: "ask", flowId: connected.flowId, query: "When is shipping?"}, "call"), {code: "UCP_ASK_UNAVAILABLE"});
   assert.equal(f.history.length, 0);
+});
+
+test("A completed Ask is revalidated after restart and warnings survive without a cached answer", async () => {
+  const f = fixture();
+  const {flowId} = await f.service().connect("topic", "first.example");
+  const ask = () => f.service().tool("topic", "frontvia_ask", {action: "ask", flowId, query: "How do I wash it?"}, "retry");
+  const first = await ask();
+  const key = f.history[0]!.idempotencyKey;
+  const original = f.replies.get(key) as Record<string, unknown>;
+  const messages = [
+    {type: "warning", code: "care", content: "Hand wash only."},
+    {type: "warning", code: "terms", content: "Unopened only.", presentation: "disclosure", path: "$.answer.plain"},
+  ];
+  f.replies.set(key, {...original, messages});
+  assert.deepEqual(await ask(), {...first, messages});
+  assert.deepEqual(f.history[1], f.history[0]);
+  f.replies.set(key, {...original, messages: [{...messages[1], image_url: "https://first.example/disclosure"}]});
+  await assert.rejects(ask(), {code: "INVALID_UCP_ASK_RESPONSE"});
+  f.replies.set(key, {...original, ucp: {...(original.ucp as object),status:"unknown"}});
+  await assert.rejects(ask(), {code: "INVALID_UCP_ASK_RESPONSE"});
+  f.replies.set(key, {ucp: {status: "error"}});
+  await assert.rejects(ask(), {code: "UCP_ASK_FAILED"});
+  f.loseReceipt();
+  await assert.rejects(ask(), {code: "PAP_REQUEST_UNCERTAIN"});
+  assert.equal(f.history.length, 6);
+  assert.ok(f.history.every(call => call.idempotencyKey === key));
+});
+
+test("an expired call cannot silently open another turn, even after restarting Customer", async t => {
+  const f = fixture();
+  const {flowId} = await f.service().connect("topic", "first.example");
+  const ask = () => f.service().tool("topic", "frontvia_ask", {action: "ask", flowId, query: "Does it fit?"}, "day");
+  const issued = Date.now();
+  const now = t.mock.method(Date, "now", () => issued);
+  await ask();
+  now.mock.mockImplementation(() => issued + 86_400_000);
+  await assert.rejects(ask(), {code: "UCP_ASK_EXPIRED"});
+  assert.equal(f.history.length, 1);
 });

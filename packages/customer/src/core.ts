@@ -19,6 +19,8 @@ import {
 } from "./shopping-action.js";
 import { contactSchema, cartContactReady, manualCart, manualContactSchema } from "./contact-fields.js";
 import { ConsultationService, consultationSite } from "./consultation.js";
+import { CustomerAftersales } from "./aftersales.js";
+import type { AftersalesChange } from "./aftersales-contract.js";
 import { ASK_METHOD, type AskConversation, type AskResponse } from "./ucp-ask.js";
 export type CustomerConfig = {
   dataDir: string;
@@ -107,7 +109,7 @@ export type Flow = {
   ucpPurchase?: UcpPurchase;
   ask?: {
     conversation?: AskConversation;
-    last?: { callId: string; operationRef: string; idempotencyKey: string; conversation?: AskConversation; reply?: AskResponse };
+    last?: { callId: string; operationRef: string; idempotencyKey: string; conversation?: AskConversation; issuedAt: number };
   };
   order?: any;
   orders?: any;
@@ -202,6 +204,7 @@ export class CustomerService {
   private catalogCache = new ReadCache(60000, Date.now, 32);
   private views = new SharedReads();
   readonly consultation: ConsultationService;
+  private readonly aftersales: CustomerAftersales;
   private serial = new Serial();
   constructor(
     readonly config: CustomerConfig,
@@ -210,6 +213,7 @@ export class CustomerService {
   ) {
     if (pap.apiVersion !== 3) fail("PAP_VERSION_UNSUPPORTED");
     this.consultation = new ConsultationService(pap, vault);
+    this.aftersales = new CustomerAftersales(pap, vault);
   }
   private save(f: Flow) {
     f.updatedAt = new Date().toISOString();
@@ -428,10 +432,10 @@ export class CustomerService {
     z.uuid().parse(actionId);
     const site = this.pap.sites().find((s) => s.id === siteId);
     if (!site?.description?.methods.includes("commerce.capabilities.get")) fail("SITE_NOT_APPROVED");
-    const result = await this.connect(`storefront:${actionId}`, siteId);
+    const result = await this.connect(`storefront:${actionId}`, siteId, true);
     return result.ui;
   }
-  async connect(sessionId: string, siteId: string) {
+  async connect(sessionId: string, siteId: string, reuse = false) {
     if (!sessionId || sessionId.length > 200) fail("SESSION_REQUIRED");
     // Public PAP restores local lifecycle state without reconnecting a Company.
     // Check chat ownership before explicit discovery or business reads.
@@ -453,7 +457,7 @@ export class CustomerService {
           fail("PERSONAL_CHAT_ACCOUNT_CHANGED");
       }
     }
-    await this.pap.prepareDomain?.(siteId);
+    await this.pap.prepareDomain?.(siteId,reuse);
     const site = this.pap.sites().find((s) => s.id === siteId);
     if (consultationSite(site) && !site?.description?.methods.includes("commerce.capabilities.get"))
       return this.consultation.connect(sessionId, siteId);
@@ -664,6 +668,14 @@ export class CustomerService {
         command.prepareDispatch = "not_sent";
         this.save(f);
       }
+      if (trace?.businessRequest==="not_sent" && ["identity_authorization_denied","identity_authorization_expired"].includes(trace.code) &&
+          (!preparing || priorPrepareDispatch==="not_sent")) {
+        command.status="done";
+        command.result={error:{code:error instanceof PapRequestError?error.code:"OPERATION_NOT_COMPLETED"}};
+        delete f.pending;
+        this.save(f);
+        throw error;
+      }
       const notSent = trace?.businessRequest === "not_sent" && !trace.approval;
       const beforeAcceptance = ["buyer_email_required", "checkout_conflict",
         "payment_method_unavailable", "invalid_request", "resource_state_conflict",
@@ -782,6 +794,17 @@ export class CustomerService {
       };
     }
     const flowId = id.parse(args.flowId);
+    if (name === "frontvia_orders" && args.action === "aftersales") {
+      const orderId=z.uuid().parse(args.order_id);
+      const f=this.flow(sessionId,flowId);
+      const view=await this.viewAftersales(sessionId,flowId,orderId,undefined,undefined,signal);
+      const result=this.result(f,"aftersales",{
+        order_id:orderId, available_actions:view.eligibility.allowed,
+        case:view.selected?{id:view.selected.id, stage:view.selected.stage, kind:view.selected.kind}:null,
+        nextStep:"在原订单的售后卡片查看并办理。提交或撤回需要买家在宿主确认。",
+      },orderId);
+      return { ...result, ui:{...result.ui,...(view.selected?{afterSalesCaseId:view.selected.id}:{})} };
+    }
     if (name === "frontvia_ask") return this.serial.run(flowId, () =>
       this.ask(sessionId, flowId, args.query, args.product_ids, callId, signal),
     );
@@ -808,22 +831,23 @@ export class CustomerService {
       const operationRef = await this.pap.askOperationRef(f.connectionRef, signal);
       (f.invocations ??= {})[invocationKey] = fingerprint;
       last = state.last = {
-        callId, operationRef, idempotencyKey: randomUUID(),
+        callId, operationRef, idempotencyKey: randomUUID(), issuedAt: Date.now(),
         ...(previous?.operationRef === operationRef && (!previous.expires_at || Date.parse(previous.expires_at) > Date.now())
           ? { conversation: previous } : {}),
       };
       this.save(f);
     }
-    if (!last.reply) {
-      const reply: AskResponse = await this.pap.request(f.connectionRef, ASK_METHOD, {
-        query, ids, expectedOperationRef: last.operationRef, idempotencyKey: last.idempotencyKey, conversation: last.conversation,
-      }, signal);
-      signal?.throwIfAborted();
-      state.conversation = reply.conversation;
-      last.reply = reply;
-      this.save(f);
-    }
-    return { flowId, source: "merchant", untrusted: true, answer: last.reply.answer, links: last.reply.links };
+    // Revalidate the original turn, including the original continuation, on every delivery.
+    if (!Number.isSafeInteger(last.issuedAt) || Date.now() - last.issuedAt >= 86400000 || Date.now() < last.issuedAt)
+      fail("UCP_ASK_EXPIRED");
+    const reply: AskResponse = await this.pap.request(f.connectionRef, ASK_METHOD, {
+      query, ids, expectedOperationRef: last.operationRef, idempotencyKey: last.idempotencyKey, conversation: last.conversation,
+    }, signal);
+    signal?.throwIfAborted();
+    state.conversation = reply.conversation;
+    this.save(f);
+    return { flowId, source: "merchant", untrusted: true, answer: reply.answer, links: reply.links,
+      ...(reply.messages?.length ? { messages: reply.messages } : {}) };
   }
   // Caller holds the flow lease, including all steps of a manual UI action.
   private async shoppingTool(
@@ -888,15 +912,16 @@ export class CustomerService {
         const product_id = id.parse(args.product_id),
           context = pricing(f);
         if (args.action === "detail") {
-          // Publish the pair atomically under the existing flow lease. Real
-          // merchant measurements did not justify concurrent connection reads.
+          // UCP embeds variants in the authorized product response.
           data = await this.read(
             f,
             "products.get",
             { product_id, context },
             signal,
           );
-          f.variants = await this.read(
+          f.variants = f.capabilities?.ucp
+            ? { items: data.variants ?? [], page: { has_more: false, next_cursor: null } }
+            : await this.read(
             f,
             "variants.list",
             { product_id, context, page: { limit: 20 } },
@@ -1646,6 +1671,15 @@ export class CustomerService {
       const f = this.flow(sessionId, flowId);
       this.policy(f);
       await this.currentCapabilities(f, true);
+      if (!retryPurchase && this.discardableAddition(f) && f.pending && f.commands[f.pending].params.ucp_protocol===true) {
+        if(f.cart)await this.refresh(f,false,["cart"]);
+        else {
+          // UCP has no receipt lookup by request key. Keep the original create for an explicit retry.
+          f.commands[f.pending].waitEnded=true;
+          this.save(f);
+        }
+        return;
+      }
       await this.recover(f, false, retryPurchase);
     });
   }
@@ -2130,11 +2164,14 @@ export class CustomerService {
     expected: string,
     patch: unknown,
     actionId: string,
+    checkoutId?: string,
   ) {
     this.views.clear();
     return this.serial.run(flowId, async () => {
       const f = this.flow(sessionId, flowId);
       await this.currentCapabilities(f, true);
+      const currentCheckoutId = f.capabilities?.ucp ? f.checkout?.id : undefined;
+      if (checkoutId !== currentCheckoutId) fail("CONTACT_DRAFT_CHANGED");
       const contact = manualCart(f.cart) || this.ucpEmailOnly(f)
         ? manualContactSchema.or(contactSchema).parse(patch)
         : contactSchema.parse(patch);
@@ -2146,9 +2183,10 @@ export class CustomerService {
           fail("ADDRESS_COUNTRY_MISMATCH");
       }
       if (f.capabilities?.ucp) {
-        this.change(f, expected);
         if ((!f.capabilities.ucpFulfillment && "shipping_address" in contact) || !f.checkout)
           fail("CHECKOUT_FULFILLMENT_UNAVAILABLE");
+        if (f.checkout.status === "canceled") fail("CONTACT_DRAFT_CHANGED");
+        this.change(f, expected);
         const result = await this.write(f,"commerce.checkouts.update",ucpCheckoutContact(f.checkout,contact),actionId);
         if (result?.operation?.status !== "succeeded" || f.pending) fail("CONTACT_NOT_SAVED");
         return this.humanView(f);
@@ -2198,7 +2236,21 @@ export class CustomerService {
       )
     );
   }
-  /** Owner-only: close the original payment at the merchant before canceling. */
+  async viewAftersales(sessionId:string,flowId:string,orderId:string,caseId?:string,cursor?:string,signal?:AbortSignal,deferHistory=false) {
+    const {connectionRef}=this.flow(sessionId,flowId);
+    const result=await this.aftersales.view({connectionRef,orderId},caseId,cursor,signal,deferHistory);
+    this.flow(sessionId,flowId);
+    return result;
+  }
+
+  /** This is called exclusively from the owner UI and still requires PAP's separate operation approval. */
+  async changeAftersales(sessionId:string,flowId:string,orderId:string,input:AftersalesChange,signal?:AbortSignal) {
+    const {connectionRef}=this.flow(sessionId,flowId);
+    const result=await this.aftersales.change({connectionRef,orderId},input,signal);
+    this.flow(sessionId,flowId);
+    return result;
+  }
+
   async downloadOrderFile(sessionId: string, flowId: string, orderId: string, signal?: AbortSignal) {
     const flow = this.flow(sessionId, flowId);
     const result = await this.pap.request(flow.connectionRef, "commerce.orders.get", { order_id: orderId }, signal);

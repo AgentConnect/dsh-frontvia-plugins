@@ -38,11 +38,21 @@ export async function requestAsk(operation: UcpOperation, input: AskInput, send:
       ...(continuation ? { conversation: { id: continuation.id } } : {}),
     },
   });
+  if (status === 409 && body?.messages?.[0]?.code === "ask_answer_expired") fail("UCP_ASK_EXPIRED");
   if (status !== 200 || body?.ucp?.status === "error") fail("UCP_ASK_FAILED");
-  if (body?.ucp?.version !== VERSION || !Array.isArray(body.ucp.capabilities?.[ASK_CAPABILITY]) ||
+  if (body?.ucp?.status !== "success" || body.ucp.version !== VERSION || !Array.isArray(body.ucp.capabilities?.[ASK_CAPABILITY]) ||
       !body.ucp.capabilities[ASK_CAPABILITY].some((entry: any) => entry?.version === VERSION) ||
       typeof body.answer?.plain !== "string" || !body.answer.plain.trim() || body.answer.plain.length > 12000)
     fail("INVALID_UCP_ASK_RESPONSE");
+  const messages = z.array(z.object({
+    type: z.enum(["info","warning"]), code: z.string().min(1).max(128),
+    content: z.string().trim().min(1).max(4000), path: z.string().max(512).optional(),
+    presentation: z.enum(["notice","disclosure"]).optional(),
+    content_type: z.enum(["plain","markdown"]).optional(),
+    // A required visual cannot be silently dropped or remotely fetched.
+    image_url: z.never().optional(),
+  })).max(24).safeParse(body.messages === undefined ? [] : body.messages);
+  if (!messages.success) fail("INVALID_UCP_ASK_RESPONSE");
   const parsed = conversationSchema.safeParse(body.conversation);
   if (body.conversation !== undefined && !parsed.success) fail("INVALID_UCP_ASK_RESPONSE");
   const relatedLinks: Array<{url?: unknown; type?: unknown; title?: unknown; id?: unknown} | null> =
@@ -59,6 +69,7 @@ export async function requestAsk(operation: UcpOperation, input: AskInput, send:
   });
   return {
     answer: body.answer.plain as string,
+    messages: messages.data,
     links,
     ...(parsed.success ? { conversation: { ...parsed.data, operationRef: operation.operationRef } } : {}),
   };

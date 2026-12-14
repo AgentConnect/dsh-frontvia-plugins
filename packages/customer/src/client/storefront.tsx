@@ -31,6 +31,7 @@ import {
   EmptyTitle,
   EmptyDescription,
   Field,
+  FieldError,
   FieldGroup,
   FieldSet,
   FieldLegend,
@@ -55,14 +56,20 @@ import { productImage } from "./product-image.js";
 import { PaymentCard, paymentState } from "./payment-card.js";
 import {
   isRequiredContact,
+  isNumericChineseAddress,
+  numericAddressMessage,
   cartContactReady,
   deliveryReady as currentDeliveryReady,
   manualCart,
 } from "../contact-fields.js";
 import type { ShoppingAction } from "../shopping-action.js";
+import { AftersalesPanel, type AftersalesRequest } from "./aftersales.js";
 type Action = (operation: string, payload?: any, onResult?: (value: any) => void) => Promise<boolean>;
 type Props = {
   downloadOrder?: (orderId: string) => Promise<any>;
+  aftersales?: AftersalesRequest;
+  initialAftersales?: boolean;
+  initialAftersalesCaseId?: string;
   draftScope: string;
   data: any;
   busy: boolean;
@@ -108,42 +115,63 @@ function AddressForm({
   form,
   setForm,
   saveLabel,
+  checkoutId,
+  errorVisible,
+  onSaveAttempt,
 }: {
   saveLabel?: string;
+  checkoutId?: string;
+  errorVisible: boolean;
+  onSaveAttempt: (actionId: string) => void;
   form: Record<string, string>;
   setForm: (value: Record<string, string>) => void;
   data: any;
   busy: boolean;
   action: Action;
-  next: () => Promise<void>;
+  next: (actionId: string) => void;
 }) {
   const id = useId();
   const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [invalidAddress, setInvalidAddress] = useState(false);
   const savingRef = useRef(false);
+  const lineInput = useRef<HTMLInputElement>(null);
   return (
     <form
       onSubmit={async (event) => {
         event.preventDefault();
-        if (savingRef.current) return;
+        if (busy || savingRef.current) return;
+        setSaveFailed(false);
+        if (isNumericChineseAddress(data.pricing.country, form.line1 ?? "")) {
+          setInvalidAddress(true);
+          lineInput.current?.focus();
+          return;
+        }
+        setInvalidAddress(false);
         savingRef.current = true;
         setSaving(true);
         try {
           const { email, ...address } = form;
+          const actionId = crypto.randomUUID();
+          onSaveAttempt(actionId);
           const ok = await action("contact", {
             expected_version: data.cart.version,
-            actionId: crypto.randomUUID(),
+            ...(checkoutId ? { checkout_id: checkoutId } : {}),
+            actionId,
             patch: {
               ...(email?.trim() ? { email: email.trim() } : {}),
               shipping_address: { ...address, country: data.pricing.country },
             },
-          });
-          if (ok) await next();
+          }).catch(() => false);
+          if (ok) next(actionId);
+          else setSaveFailed(true);
         } finally {
           savingRef.current = false;
           setSaving(false);
         }
       }}
       className="fv-stack"
+      aria-busy={saving}
     >
       <FieldGroup>
         {contactFields.map(([key, label, autoComplete, max]) => (
@@ -151,6 +179,7 @@ function AddressForm({
             key={key}
             className={key === "line1" ? "fv-wide" : undefined}
             data-disabled={busy || saving}
+            data-invalid={key === "line1" && invalidAddress ? true : undefined}
           >
             <FieldLabel htmlFor={`${id}-${key}`}>
               {label}
@@ -159,6 +188,7 @@ function AddressForm({
             <Input
               id={`${id}-${key}`}
               name={key}
+              ref={key === "line1" ? lineInput : undefined}
               autoComplete={autoComplete}
               required={isRequiredContact(data.pricing.country, key)}
               maxLength={max}
@@ -167,8 +197,17 @@ function AddressForm({
               }
               value={form[key] ?? ""}
               disabled={busy || saving}
-              onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+              aria-invalid={key === "line1" && invalidAddress ? true : undefined}
+              aria-describedby={key === "line1" && invalidAddress ? `${id}-address-error` : undefined}
+              onChange={(e) => {
+                setSaveFailed(false);
+                if (key === "line1") setInvalidAddress(false);
+                setForm({ ...form, [key]: e.target.value });
+              }}
             />
+            {key === "line1" && invalidAddress && (
+              <FieldError id={`${id}-address-error`}>{numericAddressMessage}</FieldError>
+            )}
           </Field>
         ))}
       </FieldGroup>
@@ -177,9 +216,16 @@ function AddressForm({
         。收货资料仅用于配送，不会发送给 AI 模型。
       </p>
       <Button type="submit" disabled={busy || saving}>
-        {saving && <Spinner />}{saveLabel ?? "保存地址，选择配送"}
+        {saving && <Spinner />}{saving ? "正在保存…" : saveLabel ?? "保存地址，选择配送"}
         <ArrowRight data-icon="inline-end" />
       </Button>
+      {saveFailed && !errorVisible && (
+        <Alert variant="destructive">
+          <AlertDescription>
+            {checkoutId ? "未能确认收货信息已保存，请核对原草稿。" : "未能确认收货信息已保存，请核对购物车。"}
+          </AlertDescription>
+        </Alert>
+      )}
     </form>
   );
 }
@@ -241,7 +287,7 @@ function UcpCheckoutActions({data, busy, action, now, orderView = false}: {
             pairing.current.open = true;
           }
         }}>
-        {checkout.status === "completed" ? "在浏览器查看订单与售后" : "在浏览器继续"}
+        {checkout.status === "completed" ? "在浏览器查看订单" : "在浏览器继续"}
       </a>
       {!hosted && <details ref={pairing} className="fv-browser-pairing">
         <summary>浏览器要求配对时，输入代码</summary>
@@ -323,6 +369,9 @@ export function Storefront(props: Props) {
 }
 function StorefrontContent({
   downloadOrder,
+  aftersales,
+  initialAftersales,
+  initialAftersalesCaseId,
   data,
   busy,
   error,
@@ -335,17 +384,43 @@ function StorefrontContent({
   initialOrderId,
   onViewChange,
 }: Props) {
+  const cartId = data?.cart?.id;
+  const checkoutId = data?.capabilities?.ucp ? data.checkout?.id : undefined;
+  const addressScope = cartId && (!data.capabilities?.ucp || (checkoutId && data.checkout.status !== "canceled"))
+    ? JSON.stringify([cartId, checkoutId])
+    : undefined;
   const [addressDraft, setAddressDraft] = useState<{
-    cartId: string;
-    values: Record<string, string>;
+    scope: string;
+    values?: Record<string, string>;
+    submission?: string;
+    saved?: boolean;
   }>();
+  const currentAddress = addressDraft?.scope === addressScope ? addressDraft : undefined;
   useEffect(() => {
-    // A missing read result must not clear the local draft. A different cart must.
-    if (data?.cart?.id && addressDraft && addressDraft.cartId !== data.cart.id)
-      setAddressDraft(undefined);
-  }, [data?.cart?.id, addressDraft?.cartId]);
+    // Keep edits through a failed read, but retire them when a different cart or checkout is known.
+    if (cartId) setAddressDraft(current => current?.scope === addressScope ? current : undefined);
+  }, [cartId, addressScope]);
+  const setAddressValues = (values: Record<string, string>) => {
+    if (addressScope) setAddressDraft({ scope: addressScope, values });
+  };
+  const startAddressSave = (actionId: string) => {
+    if (addressScope) setAddressDraft({
+      scope: addressScope,
+      values: currentAddress?.values,
+      submission: actionId,
+    });
+  };
+  const finishAddressSave = (actionId: string) => {
+    setAddressDraft(current => current && current.scope === addressScope && current.submission === actionId
+      ? { scope: current.scope, saved: true }
+      : current);
+  };
   const [tab, setTab] = useState<string>(initialTab ?? "products");
   const [step, setStep] = useState<number>();
+  const savedCartAddress = currentAddress?.saved && !checkoutId;
+  useEffect(() => {
+    if (savedCartAddress) setStep(1);
+  }, [savedCartAddress]);
   const [query, setQuery] = useState("");
   const [detail, setDetail] = useState(false);
   const [notice, setNotice] = useState(
@@ -388,7 +463,7 @@ function StorefrontContent({
   const initialized = useRef(false);
   const checkedPending = useRef(false);
   useEffect(() => {
-    if (!data?.pending || data.cartCreationPending) {
+    if (!data?.pending || data.cartCreationPending || data.canDiscardCartAddition) {
       checkedPending.current = false;
       return;
     }
@@ -397,10 +472,10 @@ function StorefrontContent({
       () => {
         checkedPending.current = true;
         void action(
-          data.canDiscardCartAddition ? "discard-cart-add" : checkoutRecovery ? "recover-status" : "recover",
+          checkoutRecovery ? "recover-status" : "recover",
         );
       },
-      data.canDiscardCartAddition ? 0 : 1500,
+      1500,
     );
     return () => clearTimeout(timer);
   }, [data?.pending, data?.cartCreationPending, data?.canDiscardCartAddition, checkoutRecovery, busy]);
@@ -606,6 +681,7 @@ function StorefrontContent({
     ].includes(errorCode ?? "")
       ? error
       : undefined;
+  const addressErrorVisible = !!error && (!data?.pending || (!data.cartCreationPending && !!pendingError));
   const selectedOrder = orderDetail
     ? [data?.viewedOrder, openedOrder].find(order => order?.id === orderDetail)
     : data?.order;
@@ -640,7 +716,7 @@ function StorefrontContent({
                   ? `正在处理${pendingLabel}…`
                   : pendingError ||
                     (data.canDiscardCartAddition
-                      ? "正在更新购物车…"
+                      ? "上一次加购结果待核对，请先读取原购物车。"
                       : data.canRetryCart
                         ? `${pendingLabel}暂未完成，请重试。`
                         : "状态暂未更新，请稍后刷新。")}
@@ -650,7 +726,7 @@ function StorefrontContent({
                 onClick={() =>
                   action(
                     data.canDiscardCartAddition
-                      ? "discard-cart-add"
+                      ? "recover-status"
                       : data.canRetryCart
                         ? "retry-cart"
                         : checkoutRecovery ? "recover-status" : "recover",
@@ -660,13 +736,15 @@ function StorefrontContent({
                 {busy ? (
                   <Spinner />
                 ) : data.canDiscardCartAddition ? (
-                  "取消等待"
+                  "核对原购物车"
                 ) : data.canRetryCart ? (
                   "重试"
                 ) : (
                   "刷新状态"
                 )}
               </Button>
+              {data.canDiscardCartAddition&&data.canRetryCart&&!busy&&<Button variant="outline" onClick={()=>action("retry-cart")}>继续原加购</Button>}
+              {data.canDiscardCartAddition&&!busy&&<Button variant="outline" onClick={()=>action("discard-cart-add")}>结束本次等待</Button>}
               {data.canRetryPurchase && !busy && (
                 <Button variant="outline" onClick={() => action("recover")}>
                   重试原购买请求
@@ -1231,22 +1309,34 @@ function StorefrontContent({
                             {ucpDraftAvailable && (
                               <div className="fv-stack">
                                 {(!ucpConfirmation || !data.checkout || canceledDraft) && <Button disabled={blocked} onClick={() => shop({action:"prepare"})}>
-                                  {canceledDraft ? "重新创建结算草稿" : data.checkout ? "查看结算草稿" : "创建结算草稿"}
+                                  {canceledDraft ? "重新结算" : data.checkout ? "继续结算" : "去结算"}
                                 </Button>}
                                 {data.checkout?.messages?.map((message:any,index:number) => (
                                   <p className="fv-muted" key={index}>{message.content}</p>
                                 ))}
                                 {data.checkout?.status === "incomplete" && (data.checkout.emailOnly || manualDelivery) && (
-                                  <ManualContact email={data.checkout.buyer?.email} disabled={blocked} save={email => action("contact", {
-                                    expected_version:data.cart.version, patch:{email}, actionId:crypto.randomUUID(),
+                                  <ManualContact key={addressScope} email={data.checkout.buyer?.email} disabled={blocked} save={email => action("contact", {
+                                    expected_version:data.cart.version, checkout_id:checkoutId, patch:{email}, actionId:crypto.randomUUID(),
                                   })} />
                                 )}
                                 {data.checkout?.status === "incomplete" && !data.checkout.emailOnly && !manualDelivery
                                     && data.capabilities.ucpFulfillment && ["US","CN"].includes(data.pricing.country) && (
-                                  <AddressForm data={data} busy={blocked} action={action} saveLabel="保存到结算草稿"
-                                    form={addressDraft&&addressDraft.cartId===data.cart.id?addressDraft.values:confirmedAddress}
-                                    setForm={values=>setAddressDraft({cartId:data.cart.id,values})}
-                                    next={async()=>{setAddressDraft(undefined);}} />
+                                  <AddressForm
+                                    key={addressScope}
+                                    data={data}
+                                    busy={blocked}
+                                    action={action}
+                                    saveLabel="保存到结算草稿"
+                                    checkoutId={checkoutId}
+                                    errorVisible={addressErrorVisible}
+                                    form={currentAddress?.values ?? confirmedAddress}
+                                    setForm={setAddressValues}
+                                    onSaveAttempt={startAddressSave}
+                                    next={finishAddressSave}
+                                  />
+                                )}
+                                {currentAddress?.saved && checkoutId && (
+                                  <p className="fv-muted" role="status">收货信息已保存到结算草稿。</p>
                                 )}
                                 {data.checkout?.status === "incomplete" && shippingDraft?.groups?.map((group:any) => (
                                   <FieldSet key={group.id}>
@@ -1409,26 +1499,18 @@ function StorefrontContent({
                               return ok;
                             }} /> :
                           <AddressForm
-                            key={data.cart.id}
+                            key={addressScope}
                             data={data}
-                            form={
-                              addressDraft &&
-                              addressDraft.cartId === data.cart.id
-                                ? addressDraft.values
-                                : {
-                                    ...data.cart.shipping_address,
-                                    email: data.cart.email ?? "",
-                                  }
-                            }
-                            setForm={(values) =>
-                              setAddressDraft({ cartId: data.cart.id, values })
-                            }
+                            form={currentAddress?.values ?? {
+                              ...data.cart.shipping_address,
+                              email: data.cart.email ?? "",
+                            }}
+                            setForm={setAddressValues}
                             busy={blocked}
                             action={action}
-                            next={async () => {
-                              setAddressDraft(undefined);
-                              setStep(1);
-                            }}
+                            errorVisible={addressErrorVisible}
+                            onSaveAttempt={startAddressSave}
+                            next={finishAddressSave}
                           />
                         )}
                         {checkoutStep === 1 && (
@@ -1777,6 +1859,11 @@ function StorefrontContent({
                           </CardContent>
                         </Card>
                         <div className="fv-stack">
+                          {aftersales && (initialAftersales || data.capabilities?.methods?.some(
+                            (method:{method:string;availability:string})=>method.method==="aftersales.eligibility"&&method.availability==="supported",
+                          )) && <AftersalesPanel key={selectedOrder.id} orderId={selectedOrder.id} orderRevision={JSON.stringify([selectedOrder.payment,selectedOrder.adjustments])}
+                            initialOpen={initialAftersales && initialOrderId===selectedOrder.id} request={aftersales}
+                            originalCaseId={initialOrderId===selectedOrder.id?initialAftersalesCaseId:undefined} />}
                           {ucpConfirmation && data.checkout?.id === selectedOrder.checkout_id && (
                             <UcpCheckoutActions data={data} busy={busy} action={action} now={now} orderView />
                           )}

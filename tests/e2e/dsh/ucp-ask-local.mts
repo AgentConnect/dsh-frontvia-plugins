@@ -171,7 +171,9 @@ test('DSH buyer Agent discovers and continues a public UCP Ask against the test 
   assert(initial.conversation?.id, 'Shop-issued conversation id')
   const beforeReplay = asked().length
   assert.deepEqual(await ask(topic, flowId, question, initialCallId), first)
-  assert.equal(asked().length, beforeReplay, 'A retried tool call returns its original saved answer')
+  assert.equal(asked().length, beforeReplay + 1, 'A retry must revalidate the original turn at the merchant')
+  assert.deepEqual(asked().at(-1)!.body, initial.body)
+  assert.deepEqual(asked().at(-1)!.conversation, initial.conversation)
 
   // Reload the regular Customer state from its encrypted SQLite store.
   unregisterCustomer()
