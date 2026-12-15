@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import { createHash } from "node:crypto";
+import test, { type TestContext } from "node:test";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Vault } from "../src/state.js";
 import { createRequire } from "node:module";
 import { Context } from "@deepseek-ai/cordis";
 import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
@@ -89,17 +93,17 @@ function fixture(available = true, shopping = true) {
       return {ok: true, value: reply ?? {status: 200, body: replies.get(request.idempotencyKey)}};
     },
   };
-  const service = () => new CustomerService({dataDir: "unused", sites: []}, new Pap03Business(sdk), {
+  const service = (vault?: Vault) => new CustomerService({dataDir: "unused", sites: []}, new Pap03Business(sdk), vault ?? {
     get: key => structuredClone(saved.get(key)),
     set: (key, value) => saved.set(key, structuredClone(value)),
     keys: prefix => [...saved.keys()].filter(key => key.startsWith(prefix)),
   });
-  return {history, replies, service, saved,
+  return {history, replies, service, saved, sdk,
     reply: (value: typeof reply) => { reply = value; },
     block: (value:boolean) => { blocked = value; },
     metadata: (value?:Record<string,unknown>) => { legacyResponse = value; },
     legacyConnection: (value:number) => { legacyGeneration = value; },
-    switchBinding: () => { selected = "B"; },
+    switchBinding: () => { selected = "B"; }, restoreBinding: () => { selected = "A"; },
     renew: () => { generation++; }, replace: () => { sessionRef = "other"; },
     rotateDuringRequest: () => { rotateOnSend = true; },
     enableCatalog: () => { shopping = true; }, legacy: (store: string) => { legacyStore = store; }, addShopping: (store: string) => { contextStore = store; }, loseReceipt: () => { loseNext = true; },
@@ -300,42 +304,136 @@ test("late delivery cannot publish over an uncertain retry or a newer question",
   assert.deepEqual(f.history[4].body.conversation, {id: "server-3"});
 });
 
-// Run the real DSH pipeline against an in-memory merchant and spill store.
+// Use the real DSH executor and spill policy with a controlled merchant.
+async function dshAsk(t: TestContext, service: CustomerService, flowId: string, maxInlineTokens = 12500, onSpill = () => {}) {
+  const dsh = createRequire(createRequire(import.meta.url).resolve("@deepseek-ai/dsh/package.json"));
+  const base = createRequire(dsh.resolve("@deepseek-ai/dsh-base/package.json"));
+  const ctx = new Context();
+  t.after(() => ctx.fiber.dispose());
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(ToolsService);
+  await ctx.plugin(await import(dsh.resolve("@deepseek-ai/dsh-tool-executor-native")));
+  const registry = ctx.tools;
+  base("@deepseek-ai/dsh-spill-policy").apply({
+    on: ctx.on.bind(ctx), logger: console,
+    get: () => ({saveText: async () => { onSpill(); return {locator: "memory", retrievalHint: "read"}; }}),
+  }, {maxInlineTokens});
+  registry.register(tools(service).find(tool =>
+    tool.name === "frontvia_ask")! as Parameters<typeof registry.register>[0]);
+  return async (id: string, query: string) => {
+    type Batch = Parameters<typeof registry.execute>[0];
+    const call = {type: "tool-call", id, name: "frontvia_ask",
+      arguments: JSON.stringify({action: "ask", flowId, query})} as Batch["calls"][number];
+    const {results} = await registry.execute({calls: [call], signal: t.signal,
+      agent: {id: "topic", session: {header: {id: "topic"}}} as Batch["agent"]});
+    const result = results[0].result;
+    assert(!result.isError, JSON.stringify(result.content));
+    const [block] = result.content;
+    assert(block?.type === "text");
+    return JSON.parse(block.text);
+  };
+}
+
+test("DSH delivery survives a concurrent shopping-card browse and a Vault restart", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "customer-ask-"));
+  const db = join(dir, "profile.db"), key = randomBytes(32).toString("base64url");
+  let vault = new Vault(db, key);
+  t.after(() => { vault.close(); rmSync(dir, {recursive: true, force: true}); });
+  const f = fixture(), service = f.service(vault);
+  const {flowId} = await service.connect("topic", "first.example");
+  const ask = await dshAsk(t, service, flowId);
+  const request = f.sdk.request;
+  let started!: () => void, release!: () => void, finishBrowse!: () => void;
+  const inAsk = new Promise<void>(resolve => { started = resolve; });
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const browsing = new Promise<void>(resolve => { finishBrowse = resolve; });
+  f.sdk.request = async (input, signal) => {
+    if ((input as {operationRef: string}).operationRef.startsWith("search:")) {
+      await browsing;
+      return {ok: true, value: {status: 200, body: {ucp: {version, status: "success"}, products: []}}};
+    }
+    started();
+    await waiting;
+    return request(input, signal);
+  };
+  f.reply({status: 200, body: {
+    ucp: {version, status: "success", capabilities: {[capability]: [{version}]}},
+    answer: {plain: "Steel $39, Blue $25"}, conversation: {id: "mugs"},
+  }});
+  const show = ask("show", "Show mugs");
+  await Promise.race([inAsk, show]);
+  // Queue the real UI action behind Ask, then let it save its own snapshot
+  // after DSH has published the complete answer.
+  const browse = service.shopping("topic", flowId, {intent: {action: "browse"}, actionId: randomUUID()});
+  release();
+  assert.equal((await show).answer, "Steel $39, Blue $25");
+  finishBrowse();
+  await browse;
+  vault.close();
+  vault = new Vault(db, key);
+  const restarted = f.service(vault);
+  f.reply(undefined);
+  const resumed = await dshAsk(t, restarted, flowId);
+  assert((await resumed("price", "How much is the second mug?")).answer);
+  assert.deepEqual(restarted.flow("topic", flowId).products.items, []);
+  assert.deepEqual(f.history[1].body.conversation, {id: "mugs"});
+});
+
+test("an inline delivery from a previous Customer version survives an unsent replay", async t => {
+  const f = fixture(), service = f.service();
+  const {flowId} = await service.connect("topic", "first.example");
+  const ask = await dshAsk(t, service, flowId);
+  assert((await ask("show", "Show mugs")).answer);
+  assert((await ask("sort", "Sort by price")).answer);
+  const state = f.saved.get(`flow:${flowId}`).ask;
+  const {operationRef, sessionKey} = state.last;
+  state.conversation = {id: "server-2", operationRef, sessionKey};
+  f.saved.delete(`ask-delivery:${flowId}`);
+  const send = f.sdk.request;
+  f.sdk.request = async () => ({ok: false, error: {code: "request_not_sent", businessRequest: "not_sent"}});
+  const upgraded = await dshAsk(t, f.service(), flowId);
+  assert.equal((await upgraded("sort", "Sort by price")).error.code, "PAP_REQUEST_NOT_SENT");
+  f.sdk.request = send;
+  const resumed = await dshAsk(t, f.service(), flowId);
+  assert((await resumed("price", "How much is the second one?")).answer);
+  // Keep the delivered second list, not the original input to "sort".
+  assert.deepEqual(f.history[1].body.conversation, {id: "server-1"});
+  assert.deepEqual(f.history[2].body.conversation, {id: "server-2"});
+});
+
+for (const outcome of ["not_sent", "lost then not_sent", "received", "rebound"] as const) {
+  test(`DSH keeps only a previously delivered list after a PAP limit: ${outcome}`, async t => {
+    const f = fixture(), service = f.service();
+    const {flowId} = await service.connect("topic", "first.example");
+    const ask = await dshAsk(t, service, flowId);
+    assert((await ask("show", "Show mugs")).answer);
+    if (outcome === "lost then not_sent") {
+      f.loseReceipt();
+      assert.equal((await ask("sort", "Sort by price")).error.code, "PAP_REQUEST_UNCERTAIN");
+    }
+    const send = f.sdk.request;
+    f.sdk.request = async () => {
+      if (outcome === "rebound") f.switchBinding();
+      return {ok: false, error: {code: "rate_limited", retryAfterSeconds: 60, ...(outcome === "received"
+        ? {phase: "response", businessRequest: "response_received", httpStatus: 429} as const
+        : {phase: "prepare", businessRequest: "not_sent"} as const)}};
+    };
+    assert.equal((await ask("sort", "Sort by price")).error.code, "PAP_RATE_LIMITED");
+    f.sdk.request = send;
+    if (outcome === "rebound") f.restoreBinding();
+    const resumed = await dshAsk(t, f.service(), flowId);
+    assert((await resumed("price", "How much is the second one?")).answer);
+    assert.deepEqual(f.history.at(-1)!.body.conversation, outcome === "not_sent" ? {id:"server-1"} : undefined);
+  });
+}
+
 // The second list replaces the first under the same conversation ID.
 for (const outcome of ["uncertain", "spilled"] as const) for (const retry of [false, true]) {
   test(`DSH Ask resumes only a delivered list after ${outcome}, retry=${retry}`, async t => {
     const f = fixture();
     const {flowId} = await f.service().connect("topic", "first.example");
-    const dsh = createRequire(createRequire(import.meta.url).resolve("@deepseek-ai/dsh/package.json"));
-    const base = createRequire(dsh.resolve("@deepseek-ai/dsh-base/package.json"));
     let spills = 0;
-    const start = async (maxInlineTokens: number) => {
-      const ctx = new Context();
-      t.after(() => ctx.fiber.dispose());
-      await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolsService);
-      await ctx.plugin(await import(dsh.resolve("@deepseek-ai/dsh-tool-executor-native")));
-      const registry = ctx.tools;
-      base("@deepseek-ai/dsh-spill-policy").apply({
-        on: ctx.on.bind(ctx), logger: console,
-        get: () => ({saveText: async () => { spills++; return {locator: "memory", retrievalHint: "read"}; }}),
-      }, {maxInlineTokens});
-      registry.register(tools(f.service()).find(tool =>
-        tool.name === "frontvia_ask")! as Parameters<typeof registry.register>[0]);
-      return async (id: string, query: string) => {
-        type Batch = Parameters<typeof registry.execute>[0];
-        const call = {type: "tool-call", id, name: "frontvia_ask",
-          arguments: JSON.stringify({action: "ask", flowId, query})} as Batch["calls"][number];
-        const {results} = await registry.execute({calls: [call], signal: t.signal,
-          agent: {id: "topic", session: {header: {id: "topic"}}} as Batch["agent"]});
-        const result = results[0].result;
-        assert(!result.isError, JSON.stringify(result.content));
-        const [block] = result.content;
-        assert(block?.type === "text");
-        return JSON.parse(block.text);
-      };
-    };
-    const ask = await start(1000);
+    const ask = await dshAsk(t, f.service(), flowId, 1000, () => { spills++; });
     const conversation = {id: "shared-list"};
     const list = (plain: string) => f.reply({status: 200, body: {
       ucp: {version, status: "success", capabilities: {[capability]: [{version}]}},
@@ -353,7 +451,7 @@ for (const outcome of ["uncertain", "spilled"] as const) for (const retry of [fa
     assert.deepEqual(f.history[1].body.conversation, conversation);
 
     // After restart the default budget fits the exact same merchant receipt.
-    const resumed = await start(12500);
+    const resumed = await dshAsk(t, f.service(), flowId);
     if (retry) {
       assert.equal((await resumed(...sort)).answer, sorted);
       assert.deepEqual(f.history[2], f.history[1], "retry must preserve the complete original request");

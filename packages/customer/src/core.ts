@@ -94,6 +94,8 @@ type Intent = {
   token?: string;
 };
 type StageAsk = (text: string, publish: () => void) => void;
+type AskContinuation = AskConversation & { sessionKey: string };
+type AskDelivery = { deliveryId: string; conversation: AskContinuation };
 export type Flow = {
   id: string;
   sessionId: string;
@@ -113,7 +115,7 @@ export type Flow = {
     // When shopping is withdrawn, retain the last known owner of this chat.
     storeId?: string;
     connectionDigest?: string;
-    conversation?: AskConversation & { sessionKey: string };
+    conversation?: AskContinuation; // Previously stored inline. Read once on upgrade.
     last?: { callId: string; operationRef: string; sessionKey: string; idempotencyKey: string; conversation?: AskConversation; issuedAt: number; deliveryId?: string };
   };
   order?: any;
@@ -1024,7 +1026,10 @@ export class CustomerService {
     const fingerprint = digest({ method: ASK_METHOD, query, ids: ids ?? [] });
     const prior = f.invocations?.[invocationKey];
     if (prior && prior !== fingerprint) fail("UCP_ASK_CALL_CONFLICT");
-    const previous = state.conversation;
+    const deliveryKey = `ask-delivery:${flowId}`;
+    const delivered = this.vault.get<AskDelivery>(deliveryKey);
+    const previous = delivered && delivered.deliveryId === state.last?.deliveryId
+      ? delivered.conversation : state.conversation;
     let last = state.last;
     if (last?.callId !== callId) {
       // A displaced turn cannot safely be replayed against the current conversation.
@@ -1048,10 +1053,32 @@ export class CustomerService {
     const deliveryId = randomUUID();
     last.deliveryId = deliveryId;
     this.save(f);
-    const reply: AskResponse = await this.pap.request(f.connectionRef, ASK_METHOD, {
-      query, ids, expectedOperationRef: last.operationRef, expectedSessionKey: last.sessionKey,
-      idempotencyKey: last.idempotencyKey, conversation: last.conversation,
-    }, signal);
+    // DSH can finalize while a shopping action is saving its own flow snapshot.
+    // Publish separately. A late callback must not replace a newer delivery.
+    const publish = (conversation: AskContinuation) => {
+      const current = this.vault.get<Flow>(`flow:${flowId}`);
+      if (current?.sessionId !== sessionId || current.ask?.last?.deliveryId !== deliveryId) return;
+      this.vault.set(deliveryKey, { deliveryId, conversation });
+    };
+    let reply: AskResponse;
+    try {
+      reply = await this.pap.request(f.connectionRef, ASK_METHOD, {
+        query, ids, expectedOperationRef: last.operationRef, expectedSessionKey: last.sessionKey,
+        idempotencyKey: last.idempotencyKey, conversation: last.conversation,
+      }, signal);
+    } catch (error) {
+      // Only a proven local refusal leaves the previous delivered list intact.
+      // last.conversation can be an uncertain retry's input, never proof of delivery.
+      if (previous && previous.operationRef === last.operationRef && previous.sessionKey === last.sessionKey &&
+          error instanceof PapRequestError && error.detail?.businessRequest === "not_sent") {
+        try {
+          const binding = await this.pap.askBinding(f.connectionRef, signal);
+          this.checkKnownStore(f);
+          if (binding.operationRef === last.operationRef && binding.sessionKey === last.sessionKey) publish(previous);
+        } catch { /* Keep the original PAP error and leave the continuation disabled. */ }
+      }
+      throw error;
+    }
     signal?.throwIfAborted();
     this.checkKnownStore(f);
     const result = { flowId, source: "merchant", untrusted: true, answer: reply.answer, links: reply.links,
@@ -1060,19 +1087,8 @@ export class CustomerService {
     if (text.length > 48_000) fail("INVALID_UCP_ASK_RESPONSE");
     if (reply.conversation) {
       const conversation = { ...reply.conversation, sessionKey: last.sessionKey };
-      if (stageAsk) {
-        stageAsk(text, () => {
-          // Finalization runs after the flow lease. Never restore a stale
-          // snapshot or publish over a later attempt, even for the same call.
-          const current = this.vault.get<Flow>(`flow:${flowId}`);
-          if (current?.sessionId !== sessionId || current.ask?.last?.deliveryId !== deliveryId) return;
-          current.ask.conversation = conversation;
-          this.save(current);
-        });
-      } else {
-        state.conversation = conversation;
-        this.save(f);
-      }
+      if (stageAsk) stageAsk(text, () => publish(conversation));
+      else publish(conversation);
     }
     return result;
   }
