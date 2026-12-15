@@ -837,3 +837,35 @@ for (const catalog of [false, true]) for (const lost of [false, true]) {
     assert.equal(f.history.length,2);
   });
 }
+
+for (const catalog of [false, true]) for (const lost of [false, true]) test(
+  'Ask remembers each returning store’s latest generation without a live list, catalog='+catalog+' lost='+lost, async () => {
+    const f = fixture(true, catalog);
+    const site = 'first.example';
+    const ask = (session:string, flowId:string, callId:string) => f.service().tool(session, 'frontvia_ask',
+      {action:'ask',flowId,query:'Material?'}, callId);
+    f.legacy('A');
+    f.legacyConnection(1);
+    const old = await f.service().connect('old',site);
+    await ask('old',old.flowId,'first');
+    f.legacyConnection(2);
+    await f.service().connect('latest',site);
+    f.legacy('B');
+    f.legacyConnection(7);
+    await f.service().connect('other',site);
+    f.legacy('A');
+    f.legacyConnection(0);
+    const current = await f.service().connect('new',site);
+    if (lost) {
+      f.loseReceipt();
+      await assert.rejects(ask('new',current.flowId,'one'),{code:'PAP_REQUEST_UNCERTAIN'});
+    } else await ask('new',current.flowId,'one');
+    await assert.rejects(ask('old',old.flowId,'again'),{code:'STORE_BINDING_MISMATCH'});
+    await ask('new',current.flowId,lost?'one':'two');
+    assert.equal(f.history.length,3);
+    if (lost) assert.deepEqual(f.history[2],f.history[1]);
+    else assert.deepEqual(f.history[2]?.body.conversation,{id:'server-2'});
+    f.legacyConnection(3);
+    await assert.rejects(ask('new',current.flowId,'three'),{code:'STORE_BINDING_MISMATCH'});
+    assert.equal(f.history.length,3);
+  });

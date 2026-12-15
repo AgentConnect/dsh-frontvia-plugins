@@ -442,14 +442,21 @@ export class CustomerService {
       const key = this.firstConnectionKey(f, storeId);
       if (!this.vault.get<string>(key)) this.vault.set(key, generation);
     };
-    if (known) rememberFirst(known.storeId, known.connection);
     if (known?.storeId === cap.store_id && (!current || current === known?.connection)) return;
-    rememberFirst(cap.store_id, current);
+    // A store change can arrive before connections.list. Keep the last
+    // verified generation per store, independently of the first-turn pin.
+    const latestKey = (id:string) => "ask-latest-connection:" + digest([f.connectionRef, id]);
+    if (known?.connection) {
+      rememberFirst(known.storeId, known.connection);
+      if (known.storeId !== cap.store_id) this.vault.set(latestKey(known.storeId), known.connection);
+    }
+    const latest = current ?? this.vault.get<string>(latestKey(cap.store_id));
+    rememberFirst(cap.store_id, latest);
     const firstConnection = known?.firstConnection ??
       (known?.storeId === firstStoreId ? known?.connection : undefined) ??
-      (cap.store_id === firstStoreId ? current : undefined);
+      (cap.store_id === firstStoreId ? latest : undefined);
     this.vault.set("ask-store:" + digest(f.connectionRef), {
-      storeId:cap.store_id, firstStoreId, firstConnection, connection:current,
+      storeId:cap.store_id, firstStoreId, firstConnection, connection:latest,
     });
   }
   private async liveCapabilities(f: Flow, signal?: AbortSignal) {
