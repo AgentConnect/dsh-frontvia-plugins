@@ -211,12 +211,18 @@ export function modelData(value: any): any {
     return Object.fromEntries(
       Object.entries(value)
         .filter(([k]) => !privateKeys.has(k))
-        .map(([k, v]) => [
-          k,
-          k === "next_cursor" && typeof v === "string" && v.length <= 4096
-            ? v
-            : modelData(v),
-        ]),
+        .map(([k, v]) => {
+          if (k === "next_cursor" && typeof v === "string" && v.length <= 4096)
+            return [k, v];
+          const visible = modelData(v);
+          // Shopping can fill the preview. Preserve the negotiated Ask entry
+          // in both site descriptions (strings) and capabilities (records).
+          if (k === "methods" && Array.isArray(v) && v.length > visible.length) {
+            const ask = v.findIndex(entry => entry === ASK_METHOD || entry?.method === ASK_METHOD);
+            if (ask >= visible.length) visible.push(modelData(v[ask]));
+          }
+          return [k, visible];
+        }),
     );
   return typeof value === "string" ? value.slice(0, 2000) : value;
 }

@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {Pap03Transport} from '../src/pap03-transport.js';
 import {Pap03Business} from '../src/pap03-business.js';
 import {CustomerService} from '../src/core.js';
+import {renderToolValue} from '../src/tool-presentation.js';
 import {MOCK_HANDLER,UCP_CHECKOUT_CONFIRMATION,UCP_PURCHASE_PROFILE} from '../src/ucp-business.js';
 import type {PapOperationsClient} from '@awiki/dsh-pap/product-api';
 const version='2026-08-25';
@@ -32,7 +33,7 @@ function fixture(cartOnly=false, fullFlow=false, hosted=false, orderMessages?: u
   let keepExpiredDraft = false;
   const retiredCheckouts = new Map<string, any>();
   const specs=[['commerce.capabilities.get','GET'],['update_checkout','PUT'],['search_catalog','POST'],['get_product','POST'],['create_cart','POST'],['get_cart','GET'],['update_cart','PUT'],['create_checkout','POST'],['get_checkout','GET'],['cancel_checkout','POST'],['get_order','GET']];
-  if (fullFlow) specs.push(['prepare_checkout','POST'],['approve_checkout_handoff','POST'],['complete_checkout','POST'],['list_orders','GET']);
+  if (fullFlow) specs.push(['cancel_cart','POST'],['prepare_checkout','POST'],['approve_checkout_handoff','POST'],['complete_checkout','POST'],['list_orders','GET']);
   const legacy = cartOnly ? ['commerce.checkouts.create','commerce.checkouts.get','commerce.orders.get'] : [];
   const offered = cartOnly
     ? [...specs.filter(([id])=>!id.includes('checkout')&&id!=='get_order'),...legacy.map(id=>[id,'POST'])]
@@ -303,9 +304,10 @@ async function connectFlow(f: ReturnType<typeof fixture>, sites: {siteId:string;
  const saved=new Map<string,any>();
  const vault={keys:(prefix:string)=>[...saved.keys()].filter(key=>key.startsWith(prefix)),get:<T>(key:string)=>structuredClone(saved.get(key)) as T|undefined,set:(key:string,value:unknown)=>{saved.set(key,structuredClone(value));}};
  const service=new CustomerService({dataDir:'unused',sites},new Pap03Business(f.sdk),vault);
- const {flowId}=await service.connect('chat','shop.example');
+ const connected=await service.connect('chat','shop.example');
+ const {flowId}=connected;
  const call=(args:object,command:string)=>service.tool('chat','frontvia_cart',{...args,flowId},command);
- return {service,flowId,call,vault,flow:()=>service.flow('chat',flowId)};
+ return {service,flowId,connected,call,vault,flow:()=>service.flow('chat',flowId)};
 }
 async function cartFlow(f: ReturnType<typeof fixture>) {
  const flow=await connectFlow(f);
@@ -872,29 +874,57 @@ test('the order detail carries only confirmed amounts in its own currency',async
  }
 });
 
-test('read-only Ask cannot bind a legacy cart to a newly advertised Store Context',async()=>{
-  const f=fixture();
+function advertiseAsk(f: ReturnType<typeof fixture>, blocked=false) {
   const status=f.sdk.status, operations=f.sdk.operations, request=f.sdk.request;
   const capability='dev.ucp.common.ask';
   f.sdk.status=async()=>{
     const r=await status();
-    if(r.ok) (r.value as any).companies[0].ucpCapabilities.push(capability);
+    if(r.ok) {
+      const capabilities = (r.value as any).companies[0].ucpCapabilities;
+      if (!capabilities.includes(capability)) capabilities.push(capability);
+    }
     return r;
   };
   f.sdk.operations=async()=>{
     const r=await operations();
     if(r.ok) (r.value as any[]).push({companyRef:'shop',operationRef:'ask',operationId:'ask_business',
-      method:'POST',channel:'ucp',askBinding:'a'.repeat(64)});
+      method:'POST',channel:'ucp',blocked,askBinding:'a'.repeat(64)});
     return r;
   };
   f.sdk.request=async(input:any)=>{
-    if(input.operationRef==='ask') return {ok:true,value:{status:200,body:{
-      ucp:metadata(capability),answer:{plain:'Ceramic'}}}};
+    if(input.operationRef==='ask') {
+      f.calls.push(structuredClone(input));
+      return {ok:true,value:{status:200,body:{ucp:metadata(capability),answer:{plain:'Ceramic'}}}};
+    }
     const r=await request(input);
     if(r.ok && input.operationRef==='commerce.capabilities.get')
       (r.value as any).body.result.data.store_id='physical-shop';
     return r;
   };
+}
+
+test('connect exposes negotiated Ask alongside all shopping operations and hides blocked Ask', async () => {
+  for (const blocked of [false, true]) {
+    const f = fixture(false, true);
+    advertiseAsk(f, blocked);
+    const {service, connected} = await connectFlow(f);
+    const result = JSON.parse(renderToolValue(connected));
+    const methods = result.capabilities.methods.map((entry: {method:string}) => entry.method);
+    const siteMethods = result.sites[0].description.methods;
+    assert.equal(result.cartReady, true);
+    assert.equal(result.purchaseReady, true);
+    assert.ok(methods.includes('commerce.checkouts.handoff.approve'));
+    assert.deepEqual([methods.includes('ucp.ask'), siteMethods.includes('ucp.ask')], [!blocked, !blocked]);
+    const ask = service.tool('chat','frontvia_ask',{action:'ask',flowId:result.flowId,query:'Material?'},'ask');
+    if (blocked) await assert.rejects(ask, {code:'UCP_ASK_UNAVAILABLE'});
+    else assert.equal((await ask).answer,'Ceramic');
+    assert.equal(f.calls.filter(call => call.operationRef === 'ask').length, blocked ? 0 : 1);
+  }
+});
+
+test('read-only Ask cannot bind a legacy cart to a newly advertised Store Context',async()=>{
+  const f=fixture();
+  advertiseAsk(f);
   const c=await cartFlow(f);
   const original=c.flow();
   assert.equal(original.connection,null);
