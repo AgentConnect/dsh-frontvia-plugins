@@ -4,6 +4,7 @@ import { viewScopes, type ViewScope } from "./view-scope.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   Vault,
+  PapError,
   Serial,
   fail,
   canonical,
@@ -22,6 +23,7 @@ import { ConsultationService, consultationSite } from "./consultation.js";
 import { CustomerAftersales } from "./aftersales.js";
 import type { AftersalesChange } from "./aftersales-contract.js";
 import { ASK_METHOD, type AskConversation, type AskResponse } from "./ucp-ask.js";
+import { renderToolValue } from "./tool-presentation.js";
 export type CustomerConfig = {
   dataDir: string;
   sites: {
@@ -1039,16 +1041,31 @@ export class CustomerService {
     if (!Number.isSafeInteger(last.issuedAt) || Date.now() - last.issuedAt >= 86400000 || Date.now() < last.issuedAt)
       fail("UCP_ASK_EXPIRED");
     this.checkKnownStore(f);
-    const reply: AskResponse = await this.pap.request(f.connectionRef, ASK_METHOD, {
-      query, ids, expectedOperationRef: last.operationRef, expectedSessionKey: last.sessionKey,
-      idempotencyKey: last.idempotencyKey, conversation: last.conversation,
-    }, signal);
-    signal?.throwIfAborted();
-    this.checkKnownStore(f);
-    state.conversation = reply.conversation && { ...reply.conversation, sessionKey: last.sessionKey };
-    this.save(f);
-    return { flowId, source: "merchant", untrusted: true, answer: reply.answer, links: reply.links,
-      ...(reply.messages?.length ? { messages: reply.messages } : {}) };
+    try {
+      const reply: AskResponse = await this.pap.request(f.connectionRef, ASK_METHOD, {
+        query, ids, expectedOperationRef: last.operationRef, expectedSessionKey: last.sessionKey,
+        idempotencyKey: last.idempotencyKey, conversation: last.conversation,
+      }, signal);
+      signal?.throwIfAborted();
+      this.checkKnownStore(f);
+      const result = { flowId, source: "merchant", untrusted: true, answer: reply.answer, links: reply.links,
+        ...(reply.messages?.length ? { messages: reply.messages } : {}) };
+      // DSH defaults to 12,500 tokens (four UTF-16 units per token plus framing).
+      // Keep the entire rendered block inline so a disclosure cannot be cut out.
+      if (renderToolValue(result).length > 48_000) fail("INVALID_UCP_ASK_RESPONSE");
+      state.conversation = reply.conversation && { ...reply.conversation, sessionKey: last.sessionKey };
+      this.save(f);
+      return result;
+    } catch (error) {
+      // Keep the original request for same-call recovery. A new question must
+      // not refer to a list the buyer did not see or that has since changed.
+      if (state.conversation && error instanceof PapError &&
+          ["UCP_ASK_CONVERSATION_CHANGED", "INVALID_UCP_ASK_RESPONSE"].includes(error.code)) {
+        delete state.conversation;
+        this.save(f);
+      }
+      throw error;
+    }
   }
   // Caller holds the flow lease, including all steps of a manual UI action.
   private async shoppingTool(

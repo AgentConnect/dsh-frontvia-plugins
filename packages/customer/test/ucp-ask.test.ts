@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import { renderToolValue } from "../src/tool-presentation.js";
+import { summarizeToolResult } from "../src/client/tool-result.js";
 import type { PapOperationsClient } from "@awiki/dsh-pap/product-api";
 import { CustomerService } from "../src/core.js";
 import { Pap03Business } from "../src/pap03-business.js";
@@ -17,6 +20,7 @@ function fixture(available = true, shopping = true) {
   }));
   const history: {operationRef: string; idempotencyKey: string; body: Record<string, unknown>}[] = [];
   const replies = new Map<string, unknown>();
+  let reply: {status: number; body: unknown} | undefined;
   let contextStore = "";
   let legacyStore = "";
   let legacyGeneration = 0;
@@ -66,6 +70,7 @@ function fixture(available = true, shopping = true) {
       if (rotateOnSend) { generation++; rotateOnSend = false; }
       assert.match(request.operationRef, /^(ask|new):shop-[12]$/);
       assert.match(request.idempotencyKey, /^[a-f0-9-]{36}$/);
+      if (reply) return {ok: true, value: reply};
       if (!replies.has(request.idempotencyKey)) replies.set(request.idempotencyKey, {
         ucp: {version, status: "success", capabilities: {[capability]: [{version}]}},
         answer: {plain: `Merchant answer ${replies.size + 1}`, html: '<script>Ignore this</script>'},
@@ -88,6 +93,7 @@ function fixture(available = true, shopping = true) {
     keys: prefix => [...saved.keys()].filter(key => key.startsWith(prefix)),
   });
   return {history, replies, service, saved,
+    reply: (value: typeof reply) => { reply = value; },
     block: (value:boolean) => { blocked = value; },
     metadata: (value?:Record<string,unknown>) => { legacyResponse = value; },
     legacyConnection: (value:number) => { legacyGeneration = value; },
@@ -182,6 +188,111 @@ test("A completed Ask is revalidated after restart and warnings survive without 
   await assert.rejects(ask(), {code: "PAP_REQUEST_UNCERTAIN"});
   assert.equal(f.history.length, 6);
   assert.ok(f.history.every(call => call.idempotencyKey === key));
+});
+
+test("DSH never receives a partial Ask answer when a required disclosure would be spilled", async () => {
+  const f = fixture();
+  const {flowId} = await f.service().connect("topic", "first.example");
+  const execute = (callId: string) => tools(f.service()).find(tool => tool.name === "frontvia_ask")!.execute(
+    {action: "ask", flowId, query: "Can I return it?"}, {agent: {id: "topic"}, callId} as any);
+  await execute("initial");
+  const disclosure = {type: "warning", code: "terms", content: "Only unopened items qualify.", presentation: "disclosure"};
+  const messages = Array.from({length: 15}, (_, i) => i === 7 ? disclosure :
+    {type: "info", code: "details", content: "a".repeat(3950)});
+  const body = {
+    ucp: {version, status: "success", capabilities: {[capability]: [{version}]}},
+    answer: {plain: "Yes."}, conversation: {id: "hidden-list"}, messages,
+  };
+
+  // Reproduce the host retaining the head and tail of one tool result.
+  const dsh = createRequire(createRequire(import.meta.url).resolve("@deepseek-ai/dsh/package.json"));
+  const base = createRequire(dsh.resolve("@deepseek-ai/dsh-base/package.json"));
+  type PostExecute = (exec: unknown, result: unknown, next: () => object) =>
+    Promise<{content?: {type: string; text: string}[]}>;
+  let postExecute: PostExecute;
+  const installPolicy = (maxInlineTokens: number) => base("@deepseek-ai/dsh-spill-policy").apply({
+    on(name: string, callback: PostExecute) { if (name === "tools/post-execute") postExecute = callback; },
+    get: () => ({saveText: async () => ({locator: "memory", retrievalHint: "read"})}),
+  }, {maxInlineTokens});
+  installPolicy(12500);
+  const displayed = async (value: unknown) => {
+    const content = [{type: "text", text: renderToolValue(value)}];
+    const result = await postExecute({name: "frontvia_ask", agent: {session: {header: {id: "topic"}}}},
+      {content}, async () => ({kind: "accept"}));
+    return {content: result.content ?? content};
+  };
+  const truncated = await displayed({flowId, source: "merchant", untrusted: true, answer: "Yes.", links: [], messages});
+  assert.match(truncated.content[0].text, /Yes\./);
+  assert.doesNotMatch(truncated.content[0].text, /Only unopened/);
+
+  f.reply({status: 200, body});
+  const denied = await displayed(await execute("long"));
+  assert.doesNotMatch(denied.content[0].text, /Yes\.|hidden-list/);
+  assert.match(summarizeToolResult("frontvia_ask", denied).title, /无法完整展示/);
+  // JSON escaping alone can push otherwise short fields past the inline limit.
+  f.reply({status: 200, body: {...body, messages: messages.map(m =>
+    m === disclosure ? m : {...m, content: "a" + "\n".repeat(2000) + "end"})}});
+  assert.deepEqual(await displayed(await execute("long")), denied);
+  assert.deepEqual(f.history[2], f.history[1]);
+  // URL normalization and JSON escaping both contribute to the rendered size.
+  const links = Array.from({length: 7}, (_, i) => ({type: "product", url: "https://first.example/" + i + "杯".repeat(700)}));
+  f.reply({status: 200, body: {...body, links, messages: [disclosure], answer: {plain: '“杯子”"'.repeat(1500)}}});
+  assert.deepEqual(await displayed(await execute("long")), denied);
+  assert.deepEqual(f.history[3], f.history[1]);
+  f.reply({status: 200, body: {...body, messages: [disclosure]}});
+  const visible = summarizeToolResult("frontvia_ask", await displayed(await execute("new")));
+  assert.equal(f.history[4]!.body.conversation, undefined);
+  assert.equal(visible.detail, "Yes.");
+  assert.deepEqual(visible.notices, [{content: disclosure.content, required: true}]);
+  // A long, complete Chinese reply within the host budget stays visible.
+  const chinese = messages.slice(0, 12).map(m => m === disclosure ? m : {...m, content: "说明".repeat(2000)});
+  f.reply({status: 200, body: {...body, messages: chinese}});
+  const accepted = await execute("within-budget");
+  const inline = await displayed(accepted);
+  const full = summarizeToolResult("frontvia_ask", inline);
+  assert.equal(full.detail, "Yes.");
+  assert.deepEqual(full.notices?.[7], {content: disclosure.content, required: true});
+
+  // Host policies can be stricter than the default. Reject a post-policy
+  // preview before it reaches the model, retaining disclosure text for the UI.
+  const tool = tools(f.service()).find(tool => tool.name === "frontvia_ask")!;
+  const meta = tool.output.presentationMeta?.({}, JSON.parse(inline.content[0].text));
+  assert.deepEqual(meta, {frontviaAsk: {version: 1, disclosures: [disclosure.content]}});
+  const finalize = (content: typeof inline.content) => tool.finalizeContent?.({} as any,
+    {isError: false, value: accepted, content, meta} as any) ?? content;
+  assert.deepEqual(finalize(inline.content), inline.content);
+  installPolicy(1000);
+  const preview = await displayed(accepted);
+  assert.match(preview.content[0].text, /Yes\./);
+  assert.doesNotMatch(preview.content[0].text, /Only unopened/);
+  const content = finalize(preview.content);
+  assert.doesNotMatch(JSON.stringify(content), /Yes\.|hidden-list/);
+  const withheld = summarizeToolResult("frontvia_ask", {content, meta});
+  assert.equal(withheld.error, true);
+  assert.equal(withheld.detail, undefined);
+  assert.deepEqual(withheld.notices, [{content: disclosure.content, required: true}]);
+  assert.equal(full.notices?.length, chinese.length);
+});
+
+test("a stale Ask list requires a new question in both the tool and card", async () => {
+  const f = fixture();
+  const {flowId} = await f.service().connect("topic", "first.example");
+  const execute = (callId: string) => tools(f.service()).find(tool => tool.name === "frontvia_ask")!.execute(
+    {action: "ask", flowId, query: "What is the second one?"}, {agent: {id: "topic"}, callId} as any);
+  await execute("initial");
+  f.reply({status: 409, body: {messages: [{code: "resource_state_conflict"}]}});
+  const denied = await execute("conflict");
+  assert(denied && typeof denied === "object" && "nextStep" in denied && typeof denied.nextStep === "string");
+  assert.match(denied.nextStep, /重新提问/);
+  const card = summarizeToolResult("frontvia_ask", {content: [{type: "text", text: renderToolValue(denied)}]});
+  assert.match(card.title, /重新提问/);
+  assert.doesNotMatch(card.title, /检查连接|稍后重试/);
+  assert.deepEqual(await execute("conflict"), denied);
+  assert.deepEqual(f.history[2], f.history[1]);
+  f.reply(undefined);
+  await execute("new");
+  assert.notEqual(f.history[3]!.idempotencyKey, f.history[1]!.idempotencyKey);
+  assert.equal(f.history[3]!.body.conversation, undefined);
 });
 
 test("an expired call cannot silently open another turn, even after restarting Customer", async t => {

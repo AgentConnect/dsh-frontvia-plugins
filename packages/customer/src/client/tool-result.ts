@@ -33,9 +33,16 @@ function price(value: any) {
 export function summarizeToolResult(name: string, message: any): ToolSummary {
   const value = valueOf(message);
   if (value?.error || message?.isError || !value) {
+    const saved = message?.meta?.frontviaAsk;
+    if (name === "frontvia_ask" && !message?.isError && saved?.version === 1 &&
+        Array.isArray(saved.disclosures) && saved.disclosures.every((text: unknown) => typeof text === "string")) {
+      return {error: true, title: "无法完整展示商家答复，请联系店铺核实。",
+        notices: saved.disclosures.map((content: string) => ({content, required: true}))};
+    }
     const errors: Record<string, string> = {
       UCP_ASK_SESSION_CHANGED: "店铺会话已更新，请重新提问。",
       UCP_ASK_EXPIRED: "资料或会话已更新，请重新提问。",
+      UCP_ASK_CONVERSATION_CHANGED: "商品列表已更新或过期，请指定商品名称重新提问。",
       INVALID_UCP_ASK_RESPONSE: "无法完整展示商家答复，请联系店铺核实。",
       PERSONAL_LOGIN_REQUIRED: "请在公共 Identity/PAP 设置中选择身份并授权接入。",
       PERSONAL_ACCOUNT_CHANGED: "身份已变化，请选择原公共身份或新建聊天。",

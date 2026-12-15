@@ -19,6 +19,16 @@ export function toolPresentation(value: any) {
     ? { frontviaCustomer: display } : null;
 }
 
+// Keep required disclosures with this tool event, independently of the
+// model-facing preview. No links, identifiers or other reply fields are copied.
+export function askPresentation(value: any) {
+  if (value?.error || value?.source !== "merchant" || !Array.isArray(value.messages)) return null;
+  const disclosures: string[] = value.messages
+    .filter((m: any) => m.presentation === "disclosure")
+    .map((m: any) => m.content);
+  return disclosures.length ? {frontviaAsk: {version: 1, disclosures}} : null;
+}
+
 export function renderToolValue(value: any) {
   if (!value || typeof value !== "object" || Array.isArray(value))
     return JSON.stringify(value);

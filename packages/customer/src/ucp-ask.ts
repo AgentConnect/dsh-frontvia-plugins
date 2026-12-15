@@ -41,6 +41,7 @@ export async function requestAsk(operation: UcpOperation, input: AskInput, send:
     },
   });
   if (status === 409 && body?.messages?.[0]?.code === "ask_answer_expired") fail("UCP_ASK_EXPIRED");
+  if (status === 409 && body?.messages?.[0]?.code === "resource_state_conflict") fail("UCP_ASK_CONVERSATION_CHANGED");
   if (status !== 200 || body?.ucp?.status === "error") fail("UCP_ASK_FAILED");
   if (body?.ucp?.status !== "success" || body.ucp.version !== VERSION || !Array.isArray(body.ucp.capabilities?.[ASK_CAPABILITY]) ||
       !body.ucp.capabilities[ASK_CAPABILITY].some((entry: any) => entry?.version === VERSION) ||

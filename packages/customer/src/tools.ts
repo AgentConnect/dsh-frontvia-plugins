@@ -1,4 +1,4 @@
-import { renderToolValue, toolPresentation } from "./tool-presentation.js";
+import { askPresentation, renderToolValue, toolPresentation } from "./tool-presentation.js";
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { z } from "zod";
 import { PapError } from "./state.js";
@@ -193,8 +193,19 @@ export function tools(service: CustomerService) {
           render: (_a, value) => [
             { type: "text", text: renderToolValue(value) },
           ],
-          presentationMeta: (_a, value) => toolPresentation(value),
+          presentationMeta: (_a, value) => name === "frontvia_ask" ? askPresentation(value) : toolPresentation(value),
         },
+        // A custom host budget may shorten a result after render. Never pass
+        // the model a fragment that omits qualifications from the merchant.
+        finalizeContent: name === "frontvia_ask" ? (_exec, result) => {
+          if (result.isError) return;
+          const [block] = result.content;
+          if (result.content.length === 1 && block?.type === "text" && block.text === renderToolValue(result.value)) return;
+          return [{type: "text", text: JSON.stringify({
+            error: {code: "INVALID_UCP_ASK_RESPONSE"},
+            nextStep: "无法完整展示商家答复，请联系店铺核实。不要推测商家答复。",
+          })}];
+        } : undefined,
         async execute(args, exec) {
           try {
             const sessionId = exec.agent?.id;
@@ -221,7 +232,11 @@ export function tools(service: CustomerService) {
                       : "REQUEST_NOT_COMPLETED",
               },
               nextStep:
-                e instanceof PapError && e.code === "PAP_INVALID_SESSION"
+                e instanceof PapError && e.code === "UCP_ASK_CONVERSATION_CHANGED"
+                  ? "商品列表已更新或过期。请用户指定商品名称重新提问，不要重试原请求。"
+                  : e instanceof PapError && e.code === "INVALID_UCP_ASK_RESPONSE"
+                  ? "无法完整展示商家答复，请联系店铺核实。不要推测商家答复或省略必要条件。"
+                  : e instanceof PapError && e.code === "PAP_INVALID_SESSION"
                   ? "商家拒绝了当前 PAP Session。该码不能确定是旧会话、签名或服务端域名配置问题；不要让用户重新注册、反复登录或自动重试。保留错误码并核对商家连接。"
                   : e instanceof PapError && e.code === "PAP_CREDENTIAL_UNAVAILABLE"
                     ? "PAP 无法使用本机凭证。检查已发布默认身份和 PAP 安全存储后端；该码不代表必须重新注册身份，不读取或展示密钥。"

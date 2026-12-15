@@ -135,6 +135,13 @@ test('DSH buyer Agent discovers and continues a public UCP Ask against the test 
     const result = results[0].result
     assert(!result.isError, JSON.stringify(result.content))
     assert(result.value && typeof result.value === 'object' && !Array.isArray(result.value))
+    if (name === 'frontvia_ask') {
+      // The model consumes the final text after DSH policy and tool finalization.
+      const [block] = result.content
+      assert.equal(result.content.length, 1)
+      assert(block?.type === 'text')
+      assert.deepEqual(JSON.parse(block.text), result.value, 'Ask must reach the model intact')
+    }
     return result.value as ToolResult
   }
   const connect = async (topic: string, origin: string, supportsAsk = true): Promise<string> => {
