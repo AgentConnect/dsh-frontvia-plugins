@@ -950,3 +950,118 @@ test('read-only Ask cannot bind a legacy cart to a newly advertised Store Contex
   await assert.rejects(c.service.tool('chat','frontvia_ask',
     {action:'ask',flowId:c.flowId,query:'And the lid?'},'next'),{code:'STORE_BINDING_MISMATCH'});
 });
+
+for (const stopped of ['operations', 'route', 'timeout'] as const) {
+ test('a first cart stopped before sending leaves the next add available: '+stopped,async()=>{
+  const f=fixture(false,true);
+  advertiseAsk(f);
+  const c=await connectFlow(f);
+  const {operations,request}=f.sdk;
+  f.sdk.operations=async()=>{
+   const result=await operations();
+   if(c.flow().pending && stopped==='operations')return {ok:false,error:{code:'provider_unavailable'}};
+   if(c.flow().pending && stopped==='route' && result.ok)
+    return {ok:true,value:(result.value as any[]).filter(op=>op.operationRef!=='create_cart')};
+   return result;
+  };
+  f.sdk.request=async(input:any)=>stopped==='timeout' && input.operationRef==='create_cart'
+    ? {ok:false,error:{code:'request_not_sent',businessRequest:'not_sent',phase:'prepare'}}
+    : request(input);
+  const add={action:'add',variant_id:'variant-1',quantity:1};
+  await assert.rejects(c.call(add,'first'),/PAP_PROVIDER_UNAVAILABLE|UCP_OPERATION_UNAVAILABLE|PAP_REQUEST_NOT_SENT/);
+  assert.equal(f.effects(),0);
+  assert.equal(c.flow().pending,undefined);
+  assert.deepEqual(c.flow().commands,{});
+  f.sdk.operations=operations;
+  f.sdk.request=request;
+  await c.call(add,'next');
+  assert.equal(c.flow().cart.id,'cart-1');
+  assert.equal(f.effects(),1);
+ });
+}
+
+for(const code of ['request_not_sent','identity_authorization_expired','identity_authorization_denied','resource_state_conflict'] as const) {
+ test('a rejected Complete retry cannot settle an uncertain original: '+code,async()=>{
+  const f=fixture(false,true);
+  advertiseAsk(f);
+  const c=await cartFlow(f);
+  await c.service.tool('chat','frontvia_ask',{action:'ask',flowId:c.flowId,query:'Material?'},'ask');
+  await c.service.tool('chat','frontvia_checkout',{action:'prepare',flowId:c.flowId},'draft');
+  await c.service.prepareUcpPurchase('chat',c.flowId,'prepare');
+  f.dropComplete();
+  await assert.rejects(c.service.confirmUcpPurchase('chat',c.flowId,'confirm'),/PAP_REQUEST_UNCERTAIN/);
+  const pending=c.flow().pending!;
+  if(code==='identity_authorization_expired'){
+   const legacy=c.flow();
+   delete legacy.commands[pending].dispatch;
+   c.vault.set('flow:'+c.flowId,legacy);
+  }
+  const original=f.calls.find(call=>call.operationRef==='complete_checkout');
+  const {request}=f.sdk;
+  const attempts:any[]=[];
+  f.sdk.request=async(input:any)=>{
+   if(input.operationRef!=='complete_checkout')return request(input);
+   attempts.push(structuredClone(input));
+   if(code==='resource_state_conflict')return {ok:true,value:{status:409,
+    body:{ucp:{version,status:'error'},messages:[{type:'error',code}]}}};
+   return {ok:false,error:{code,businessRequest:'not_sent',phase:'identity'}};
+  };
+  const restarted=new CustomerService({dataDir:'unused',sites:[]},new Pap03Business(f.sdk),c.vault);
+  await restarted.connect('chat','shop.example');
+  await assert.rejects(restarted.recoverFromOwner('chat',c.flowId));
+  assert.deepEqual(attempts,[original]);
+  assert.equal(c.flow().pending,pending);
+  assert.equal(c.flow().commands[pending].status,'pending');
+  assert.equal((await restarted.view('chat',c.flowId,['checkout'])).checkout.canConfirm,false);
+  await assert.rejects(restarted.confirmUcpPurchase('chat',c.flowId,'fresh'),{code:'RESOLVE_PENDING_OPERATION'});
+  f.sdk.request=request;
+  await restarted.recoverFromOwner('chat',c.flowId);
+  assert.deepEqual(f.calls.filter(call=>call.operationRef==='complete_checkout'),[original,original]);
+  assert.equal(c.flow().pending,undefined);
+ });
+}
+
+test('a cart awaiting approval survives restart, then a definite denial ends only that unsent command',async()=>{
+ const f=fixture(false,true),c=await connectFlow(f);
+ const {request}=f.sdk, attempts:any[]=[];
+ f.sdk.request=async(input:any)=>{
+  if(input.operationRef!=='create_cart')return request(input);
+  attempts.push(structuredClone(input));
+  return attempts.length===1
+    ? {ok:false,error:{code:'identity_authorization_required',businessRequest:'not_sent',phase:'approval',
+       approval:{requestId:'approval',presentation:'dialog',status:'pending'}}}
+    : {ok:false,error:{code:'identity_authorization_denied',businessRequest:'not_sent',phase:'approval'}};
+ };
+ const add={action:'add',variant_id:'variant-1',quantity:1};
+ await assert.rejects(c.call(add,'add'),/PAP_IDENTITY_AUTHORIZATION_REQUIRED/);
+ assert(c.flow().pending);
+ const restarted=new CustomerService({dataDir:'unused',sites:[]},new Pap03Business(f.sdk),c.vault);
+ await restarted.connect('chat','shop.example');
+ await assert.rejects(restarted.retryCart('chat',c.flowId),/PAP_IDENTITY_AUTHORIZATION_DENIED/);
+ assert.equal(c.flow().pending,undefined);
+ await restarted.tool('chat','frontvia_cart',{...add,flowId:c.flowId},'add');
+ assert.equal(attempts.length,2);
+ assert.deepEqual(attempts[0],attempts[1]);
+ assert.equal(f.effects(),0);
+});
+
+test('a failed status check after cart creation cannot roll back the business handoff',async()=>{
+ const f=fixture(false,true),c=await connectFlow(f);
+ const {status}=f.sdk;
+ f.sdk.status=async()=>f.effects()
+   ? {ok:false,error:{code:'request_not_sent',businessRequest:'not_sent'}}
+   : status();
+ await assert.rejects(c.call({action:'add',variant_id:'variant-1',quantity:1},'add'),/PAP_REQUEST_NOT_SENT/);
+ assert.equal(f.effects(),1);
+ f.sdk.status=status;
+ const restarted=new CustomerService({dataDir:'unused',sites:[]},new Pap03Business(f.sdk),c.vault);
+ await restarted.connect('chat','shop.example');
+ assert(restarted.flow('chat',c.flowId).pending);
+ const restored=await restarted.retryCart('chat',c.flowId);
+ assert.equal(restored.cart.id,'cart-1');
+ assert.equal(restored.pending,false);
+ const requests=f.calls.filter(call=>call.operationRef==='create_cart');
+ assert.equal(requests.length,2);
+ assert.deepEqual(requests[0],requests[1]);
+ assert.equal(f.effects(),1);
+});

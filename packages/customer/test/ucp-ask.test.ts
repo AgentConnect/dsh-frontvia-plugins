@@ -1796,3 +1796,131 @@ for (const via of ["card", "tool"] as const) {
     assert.deepEqual(f.history[1].body.conversation, {id:"server-1"});
   });
 }
+// A metadata response can reach Customer after another chat has already
+// observed a new binding, even when PAP did not need to rediscover the site.
+function pauseStoreReply(f: ReturnType<typeof discoveryFixture>, route: string, observe: () => Promise<void>) {
+  const {request, status} = f.sdk;
+  let waiting = false, paused = false;
+  f.sdk.request = async (input, signal) => {
+    const result = await request(input, signal);
+    if (!paused && (input as {operationRef:string}).operationRef === route) waiting = true;
+    return result;
+  };
+  f.sdk.status = async () => {
+    const result = await status();
+    if (waiting) {
+      waiting = false;
+      paused = true;
+      await observe();
+    }
+    return result;
+  };
+  return () => { assert(paused); Object.assign(f.sdk, {request, status}); };
+}
+
+for (const change of ["store", "generation", "interrupted", "conflicting reply", "unchanged"] as const) {
+  test("a delayed Store Context cannot overwrite another chat's observation: " + change, async t => {
+    const f = discoveryFixture();
+    const {flowId} = await f.service().connect("topic", "first.example");
+    const other = await f.service().connect("other", "first.example");
+    const service = f.service();
+    const ask = await dshAsk(t, service, flowId);
+    assert((await ask("show", "Show mugs")).answer);
+    const {request, status} = f.sdk;
+    let generation = change === "conflicting reply" ? 2 : 1, interrupt = false;
+    f.sdk.request = async (input, signal) => {
+      const route = (input as {operationRef:string}).operationRef;
+      if (route === "search:shop-1")
+        return {ok:true, value:{status:200, body:{ucp:{version,status:"success"}, products:[]}}};
+      const result = await request(input, signal);
+      if (route === "context:shop-1" && result.ok) {
+        (result.value as {body:{connection:{generation:number}}}).body.connection.generation = generation;
+        interrupt = generation === 2 && change === "interrupted";
+      }
+      return result;
+    };
+    f.sdk.status = () => interrupt ? Promise.resolve({ok:false, error:{code:"provider_unavailable"}} as const) : status();
+    const restore = pauseStoreReply(f, "context:shop-1", async () => {
+      if (change === "store") f.addShopping("replacement");
+      if (change === "generation" || change === "interrupted") generation = 2;
+      // A newer read can also confirm G1 just before a conflicting G2
+      // response arrives. Neither result alone proves that G1 is current.
+      if (change === "conflicting reply") generation = 1;
+      const browse = service.tool("other","frontvia_products",{action:"browse",flowId:other.flowId}, randomUUID());
+      if (change === "unchanged" || change === "conflicting reply") await browse;
+      else await assert.rejects(browse, {code: change === "store" ? "STORE_BINDING_MISMATCH" :
+        change === "interrupted" ? "PAP_PROVIDER_UNAVAILABLE" : "CONNECTION_GENERATION_CHANGED"});
+      interrupt = false;
+      if (change === "interrupted") await service.pap.refresh?.();
+    });
+    const turn = ["price", "Price of the second mug?"] as const;
+    const reply = await ask(...turn);
+    restore();
+    if (change === "unchanged") assert(reply.answer);
+    else {
+      assert.equal(reply.error?.code, "STORE_BINDING_MISMATCH");
+      assert.equal(f.history.length, 1);
+      Object.assign(f.sdk, {request, status});
+      f.addShopping("");
+      const resumed = await dshAsk(t, f.service(), flowId);
+      assert.equal((await resumed(...turn)).error?.code, "STORE_BINDING_MISMATCH");
+      assert.equal(f.history.length, 1, "withdrawal does not validate the old observation");
+      f.addShopping("original");
+      f.generations[0]++;
+      assert((await resumed(...turn)).answer);
+    }
+    assert.equal(f.history.length, 2);
+    assert.deepEqual(f.history[1].body.conversation, {id:"server-1"});
+  });
+}
+
+test("a delayed connections.list cannot replace the generation observed by Ask before cart creation", async t => {
+  const f = discoveryFixture();
+  f.addShopping("");
+  f.legacy("physical");
+  f.legacyConnection(1);
+  const {request, operations} = f.sdk;
+  const creates: unknown[] = [];
+  f.sdk.operations = async () => {
+    const result = await operations();
+    assert(result.ok && Array.isArray(result.value));
+    for (const id of ["create_cart", "get_cart"])
+      result.value.push({operationRef:id,operationId:id,companyRef:"shop-1",channel:"ucp",method:id === "create_cart" ? "POST" : "GET"});
+    return result;
+  };
+  f.sdk.request = async (input, signal) => {
+    const route = (input as {operationRef:string}).operationRef;
+    if (route === "create_cart") {
+      creates.push(structuredClone(input));
+      return {ok:false,error:{code:"request_uncertain",businessRequest:"unknown"}};
+    }
+    const result = await request(input, signal);
+    if (route === "commerce.capabilities.get" && result.ok)
+      (result.value as {body:{result:{data:Record<string,unknown>}}}).body.result.data.default_context =
+        {country:"US",currency:"USD",locale:"en-US"};
+    return result;
+  };
+  const service = f.service();
+  const other = await service.connect("other","first.example");
+  const {flowId} = await service.connect("topic","first.example");
+  const ask = await dshAsk(t, service, flowId);
+  assert((await ask("show","Show mugs")).answer);
+  const restore = pauseStoreReply(f,"commerce.connections.list",async () => {
+    f.legacyConnection(2);
+    await assert.rejects(service.tool("other","frontvia_ask",{action:"ask",flowId:other.flowId,query:"Any mugs?"},randomUUID()),
+      {code:"STORE_BINDING_MISMATCH"});
+  });
+  const add = () => service.tool("topic","frontvia_cart",{action:"add",flowId,variant_id:"variant-1",quantity:1},"add");
+  await assert.rejects(add(), {code:"STORE_BINDING_MISMATCH"});
+  restore();
+  assert.equal(creates.length, 0);
+  assert.equal(service.flow("topic",flowId).pending, undefined);
+  f.legacyConnection(0);
+  assert.equal((await ask("price","Price?")).error?.code, "STORE_BINDING_MISMATCH");
+  assert.equal(f.history.length, 1);
+  f.legacyConnection(1);
+  await service.pap.refresh?.(true);
+  await assert.rejects(add(), {code:"PAP_REQUEST_UNCERTAIN"});
+  assert.equal(creates.length, 1);
+  assert(service.flow("topic",flowId).pending);
+});

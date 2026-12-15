@@ -7,6 +7,8 @@ export interface PapRequestOptions {
   maxResponseBytes?: number;
   /** Synchronous local check at the final PAP SDK handoff. Never sent to the merchant. */
   beforeDispatch?: () => void;
+  /** A proven non-send. A local failure before SDK handoff has no SDK verdict. */
+  onNotSent?: (verdict?: {code: string; approvalPending: boolean}) => void;
   /** A successful metadata read whose final PAP check failed can only disprove a binding. */
   onInterruptedMetadata?: (data: unknown) => void;
 }

@@ -117,11 +117,11 @@ export class Pap03Business implements PapPort {
     return binding;
   }
   async request(ref:string,method:string,params:unknown,signal?:AbortSignal,options?:PapRequestOptions){
-    let askDispatched = false;
+    let dispatched = false, responded = false;
     const send = (target:StoreConnection) => this.transport.request(target,method,params as Record<string,unknown>,
       signal, () => {
         options?.beforeDispatch?.();
-        if (method === ASK_METHOD) askDispatched = true;
+        dispatched = true;
       });
     try {
       const metadata = method === 'commerce.capabilities.get' || method === 'commerce.connections.list';
@@ -151,6 +151,7 @@ export class Pap03Business implements PapPort {
           throw error;
         }
       }
+      responded = true;
       if(method===ASK_METHOD) {
         const current = await this.askBinding(ref, signal);
         signal?.throwIfAborted();
@@ -176,9 +177,12 @@ export class Pap03Business implements PapPort {
       return result;
     } catch(error){
       if(error instanceof PapRequestError && (error.detail?.code==='permission_denied'||error.detail?.code==='disconnected')) this.epoch='';
-      // Both preflight and delivery read the PAP catalog. Only a failure
-      // before calling the Ask SDK can prove that nothing was dispatched.
-      if (method === ASK_METHOD && !askDispatched) {
+      // A delivery-time status or catalog failure says nothing about the
+      // preceding write. Only the actual request can report a non-send.
+      if (!dispatched) options?.onNotSent?.();
+      else if (!responded && error instanceof PapRequestError && error.detail?.businessRequest === 'not_sent')
+        options?.onNotSent?.({code:error.code, approvalPending:!!error.detail.approval});
+      if (method === ASK_METHOD && !dispatched) {
         if (error instanceof PapRequestError && error.detail)
           throw new PapRequestError({...error.detail,phase:'prepare',businessRequest:'not_sent'}, true);
         if (!(error instanceof PapError))

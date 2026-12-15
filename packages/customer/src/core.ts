@@ -54,7 +54,9 @@ type Command = {
   params: any;
   status: "pending" | "done" | "discarded";
   waitEnded?: boolean;
+  // An older profile only tracked Prepare. No recorded proof means unknown.
   prepareDispatch?: "not_sent" | "unknown";
+  dispatch?: "not_sent" | "unknown";
   reopen?: { cartId: string; key: string };
   cartRejection?: CartRejection;
   checkoutRejection?: "UCP_ETAG_MISMATCH";
@@ -446,7 +448,10 @@ export class CustomerService {
   // connectionRef already scopes a PAP company to its public identity. A live
   // observation in one chat must invalidate incompatible continuations in all.
   private knownStore(f: Flow) {
-    return this.vault.get<{storeId: string; firstStoreId: string; firstConnection?: string; connection?: string}>("ask-store:" + digest(f.connectionRef));
+    return this.vault.get<{storeId: string; firstStoreId: string; firstConnection?: string; connection?: string; revision?: number}>("ask-store:" + digest(f.connectionRef));
+  }
+  private storeRevision(f: Flow) {
+    return this.knownStore(f)?.revision ?? 0;
   }
   private firstConnectionKey(f: Flow, storeId: string) {
     return "ask-first-connection:" + digest([f.connectionRef, storeId]);
@@ -474,17 +479,32 @@ export class CustomerService {
     if (changedStore)
       this.vault.set(this.recheckKey(f, known.storeId), known.connection ? "connection" : "store");
     if (changedConnection) this.vault.set(this.recheckKey(f, cap.store_id), "connection");
+    // A response already in flight cannot resolve this new uncertainty.
+    this.vault.set("ask-store:" + digest(f.connectionRef), {...known, revision:(known.revision ?? 0) + 1});
   }
-  private recordStore(f: Flow, cap: any, connection = cap.ucp_connection) {
+  private recordStore(f: Flow, revision: number, cap: any, connection = cap.ucp_connection) {
     if (this.temporaryBinding(cap)) return;
     const known = this.knownStore(f);
     if (!known && !f.ask && !cap.methods.some((m:any) => m.method === ASK_METHOD)) return;
-    const resolveRecheck = () => {
-      const key = this.recheckKey(f, cap.store_id);
-      const recheck = this.vault.get<"store" | "connection" | false>(key);
+    const key = this.recheckKey(f, cap.store_id);
+    const recheck = this.vault.get<"store" | "connection" | false>(key);
+    const current = connection ? digest(connection) : undefined;
+    const same = known?.storeId === cap.store_id && (!current || current === known?.connection);
+    // PAP discovery can stay unchanged across store replacements. Compare
+    // against the shared observation from before the read, synchronously
+    // with publication. An identical concurrent result can be reused as-is.
+    if (revision !== (known?.revision ?? 0)) {
+      if (same && !recheck) return;
+      // Completion order cannot establish which conflicting read was newer.
+      // Keep the current pin but require an independent, complete recheck.
+      this.interruptedBinding(f, cap, connection);
+      fail("STORE_BINDING_MISMATCH");
+    }
+    const publish = (binding: NonNullable<typeof known>) => {
+      this.vault.set("ask-store:" + digest(f.connectionRef), {...binding, revision:revision + 1});
       if (recheck && (connection || recheck === "store")) this.vault.set(key, false);
     };
-    const current = connection ? digest(connection) : undefined;
+    if (known && same) return publish(known);
     const firstStoreId = known?.firstStoreId ?? cap.store_id;
     // The original record holds the first store's pin. Later stores sharing
     // the same PAP company each need their own, including after a restart.
@@ -493,7 +513,6 @@ export class CustomerService {
       const key = this.firstConnectionKey(f, storeId);
       if (!this.vault.get<string>(key)) this.vault.set(key, generation);
     };
-    if (known?.storeId === cap.store_id && (!current || current === known?.connection)) return resolveRecheck();
     // A store change can arrive before connections.list. Keep the last
     // verified generation per store, independently of the first-turn pin.
     if (known?.connection) {
@@ -505,10 +524,7 @@ export class CustomerService {
     const firstConnection = known?.firstConnection ??
       (known?.storeId === firstStoreId ? known?.connection : undefined) ??
       (cap.store_id === firstStoreId ? latest : undefined);
-    this.vault.set("ask-store:" + digest(f.connectionRef), {
-      storeId:cap.store_id, firstStoreId, firstConnection, connection:latest,
-    });
-    resolveRecheck();
+    publish({storeId:cap.store_id, firstStoreId, firstConnection, connection:latest});
   }
   private async readCapabilities(f: Flow, signal?: AbortSignal) {
     const cap = await this.read(f, "capabilities.get", {}, signal);
@@ -547,8 +563,9 @@ export class CustomerService {
       key ? `${f.siteId}:${key}` : undefined,
       async () => {
         const discovery = this.pap.askDiscoveryGeneration?.(f.connectionRef);
+        const revision = this.storeRevision(f);
         const cap = await this.readCapabilities(f);
-        if (discovery === this.pap.askDiscoveryGeneration?.(f.connectionRef)) this.recordStore(f, cap);
+        if (discovery === this.pap.askDiscoveryGeneration?.(f.connectionRef)) this.recordStore(f, revision, cap);
         else {
           this.interruptedBinding(f, cap);
           if (firstShoppingBinding) fail("STORE_BINDING_MISMATCH");
@@ -725,12 +742,16 @@ export class CustomerService {
         f.capabilities = cap;
         if (checkStore && discovery !== this.pap.askDiscoveryGeneration?.(f.connectionRef))
           fail("STORE_BINDING_MISMATCH");
+        const revision = this.storeRevision(f);
         const selected = await this.selectedConnection(f);
         if (checkStore && discovery !== this.pap.askDiscoveryGeneration?.(f.connectionRef)) {
           this.interruptedBinding(f, cap, selected);
           fail("STORE_BINDING_MISMATCH");
         }
-        if (selected) this.recordStore(f, cap, selected);
+        if (selected) {
+          this.checkStoreIdentity(f, cap.store_id);
+          this.recordStore(f, revision, cap, selected);
+        }
         if (f.ask) this.checkKnownStore(f);
         if (f.connection && selected && canonical(f.connection) !== canonical(selected))
           this.rejectBinding(f, "CONNECTION_GENERATION_CHANGED");
@@ -823,6 +844,7 @@ export class CustomerService {
     // Without Store Context, capabilities only identify the store. A new
     // effect must also confirm the selected connection under this discovery.
     if (!cap.ucp_connection && (f.ask || f.connection || this.knownStore(f))) {
+      const revision = this.storeRevision(f);
       const live = await this.selectedConnection(f, signal);
       if (signal?.aborted || discovery !== this.pap.askDiscoveryGeneration?.(f.connectionRef)) {
         this.interruptedBinding(f, cap, live);
@@ -830,7 +852,7 @@ export class CustomerService {
         fail("STORE_BINDING_MISMATCH");
       }
       const known = this.checkStoreIdentity(f, cap.store_id);
-      if (live) this.recordStore(f, cap, live);
+      if (live) this.recordStore(f, revision, cap, live);
       if ((f.connection && (!live || canonical(f.connection) !== canonical(live))) ||
           (!live && known?.connection)) this.rejectBinding(f);
       this.checkKnownStore(f, live);
@@ -843,22 +865,39 @@ export class CustomerService {
     check();
     return check;
   }
-  private stageWrite(f: Flow, command: Command, check: () => void): PapRequestOptions {
+  private stageWrite(f: Flow, command: Command, check: () => void) {
+    const fresh = !f.commands[command.key];
+    const priorUnknown = !fresh && (command.dispatch ?? command.prepareDispatch) !== "not_sent";
+    // A crash during the handoff is uncertain. Only a positive non-send
+    // verdict for every attempt can restore a pending approval or undo staging.
+    command.dispatch = "unknown";
+    delete command.prepareDispatch;
     f.commands[command.key] = command;
     f.pending = command.key;
     this.save(f);
-    return {beforeDispatch: () => {
-      try { check(); }
-      catch (error) {
-        // This new command never reached PAP. Recovery of an older uncertain
-        // write must instead retain the original command and key.
-        delete f.commands[command.key];
+    const options: PapRequestOptions = {
+      beforeDispatch: check,
+      onNotSent: verdict => {
+        if (priorUnknown) return;
+        command.dispatch = "not_sent";
+        if (verdict?.approvalPending || (!verdict && !fresh)) {
+          // A local failure on an approval retry does not cancel that approval.
+          this.save(f);
+          return;
+        }
+        if (verdict && ["PAP_IDENTITY_AUTHORIZATION_DENIED", "PAP_IDENTITY_AUTHORIZATION_EXPIRED"].includes(verdict.code)) {
+          command.status = "done";
+          command.result = {error:{code:verdict.code}};
+          if (f.intent?.key === command.key) delete f.intent;
+        } else {
+          delete f.commands[command.key];
+          if (f.intent?.key === command.key) delete f.intent.token;
+        }
         delete f.pending;
-        if (f.intent?.key === command.key) delete f.intent.token;
         this.save(f);
-        throw error;
-      }
-    }};
+      },
+    };
+    return {options, priorUnknown};
   }
   private async write(
     f: Flow,
@@ -904,22 +943,18 @@ export class CustomerService {
       params: { ...params, meta: { idempotency_key: key } },
       status: "pending",
     };
-    if (method === "commerce.checkouts.prepare" && params.ucp_protocol === true)
-      command.prepareDispatch = "not_sent";
-    return this.dispatchWrite(f, command, signal, this.stageWrite(f, command, check));
+    return this.dispatchWrite(f, command, signal, check);
   }
-  private async dispatchWrite(f: Flow, command: Command, signal?: AbortSignal, staged?: PapRequestOptions) {
-    const options = staged ?? {beforeDispatch: await this.writeGuard(f, signal)};
-    const preparing = command.params.ucp_protocol === true && command.method === "commerce.checkouts.prepare";
-    const priorPrepareDispatch = command.prepareDispatch;
-    if (preparing) {
-      command.prepareDispatch = "unknown";
-      this.save(f);
-    }
+  private async dispatchWrite(f: Flow, command: Command, signal?: AbortSignal, initialCheck?: () => void) {
+    const check = initialCheck ?? await this.writeGuard(f, signal);
+    const {options, priorUnknown} = this.stageWrite(f, command, check);
     let response;
     try {
       response = await this.pap.request(f.connectionRef, command.method, command.params, signal, options);
     } catch (error) {
+      // A rejected retry cannot tell us whether the first attempt took effect.
+      // Only a successful replay or authoritative reconciliation can settle it.
+      if (priorUnknown) throw error;
       if (command.params.ucp_protocol === true && command.method === "commerce.checkouts.update" &&
           isUcpResponseError(error) && error.status === 412 && error.code === "etag_mismatch") {
         command.status = "done";
@@ -933,25 +968,10 @@ export class CustomerService {
         fail(command.checkoutRejection);
       }
       const rejection = isUcpResponseError(error) ? error.code : undefined;
-      const trace = error instanceof PapRequestError ? error.detail : undefined;
-      if (preparing && priorPrepareDispatch === "not_sent" && trace?.businessRequest === "not_sent") {
-        command.prepareDispatch = "not_sent";
-        this.save(f);
-      }
-      if (trace?.businessRequest==="not_sent" && ["identity_authorization_denied","identity_authorization_expired"].includes(trace.code) &&
-          (!preparing || priorPrepareDispatch==="not_sent")) {
-        command.status="done";
-        command.result={error:{code:error instanceof PapRequestError?error.code:"OPERATION_NOT_COMPLETED"}};
-        delete f.pending;
-        this.save(f);
-        throw error;
-      }
-      const notSent = trace?.businessRequest === "not_sent" && !trace.approval;
       const beforeAcceptance = ["buyer_email_required", "checkout_conflict",
         "payment_method_unavailable", "invalid_request", "resource_state_conflict",
       ].includes(rejection ?? "");
-      if (command.params.ucp_protocol === true && (notSent || beforeAcceptance) &&
-          (!preparing || priorPrepareDispatch === "not_sent") &&
+      if (command.params.ucp_protocol === true && beforeAcceptance &&
           ["commerce.checkouts.prepare", "commerce.checkouts.confirm", "commerce.checkouts.cancel"].includes(command.method)) {
         command.status = "done";
         delete f.pending;
@@ -1094,6 +1114,7 @@ export class CustomerService {
     const configured = this.config.sites.find(site => site.siteId === f.siteId)?.storeId;
     let discovery = this.pap.askDiscoveryGeneration?.(f.connectionRef);
     for (let attempt = 0; ; attempt++) {
+      const revision = this.storeRevision(f);
       const cap = await this.readCapabilities(f, signal);
       const ask = cap.methods.find((m:any) => m.method === ASK_METHOD && m.availability === "supported");
       const temporary = this.temporaryBinding(cap);
@@ -1117,7 +1138,7 @@ export class CustomerService {
         discovery = current;
         continue;
       }
-      this.recordStore(f, cap, live);
+      this.recordStore(f, revision, cap, live);
       if (!ask) fail("UCP_ASK_UNAVAILABLE");
       const key = this.conflictKey(f);
       if (temporary) {
@@ -2247,7 +2268,7 @@ export class CustomerService {
     const command = this.pendingUcpPreparation(f);
     if (!command || !f.checkout || command.params.checkout_id !== f.checkout.id) return;
     if (command.reopen && f.checkout.status === "canceled") return;
-    const expiredUnsent = command.prepareDispatch === "not_sent" && f.checkout.status === "incomplete" &&
+    const expiredUnsent = (command.dispatch ?? command.prepareDispatch) === "not_sent" && f.checkout.status === "incomplete" &&
       Date.parse(f.checkout.expires_at) <= Date.now();
     if (!expiredUnsent && !["complete_in_progress", "completed", "canceled"].includes(f.checkout.status)) return;
     command.status = "done";
@@ -2482,7 +2503,7 @@ export class CustomerService {
         hostedHandoff: handoff?.hosted === true,
         emailOnly: this.ucpEmailOnly(f),
         canPrepare: this.canPrepareUcpPurchase(f),
-        canConfirm: f.capabilities?.ucpCheckoutConfirmation === true && !!f.ucpPurchase &&
+        canConfirm: !f.pending && f.capabilities?.ucpCheckoutConfirmation === true && !!f.ucpPurchase &&
           this.validUcpPurchase(f, f.ucpPurchase) && f.checkout.status === "ready_for_complete" &&
           Date.parse(f.ucpPurchase.expiresAt) > Date.now(),
         messages: f.checkout.messages,
@@ -2937,7 +2958,7 @@ export class CustomerService {
         status: "pending",
       };
       const r = await this.pap.request(f.connectionRef, c.method, c.params,
-        undefined, this.stageWrite(f, c, check));
+        undefined, this.stageWrite(f, c, check).options);
       if (r.error) {
         c.lastError = safeRpcError(r.error);
         if (confirmationNotAdmitted(r.error)) {
