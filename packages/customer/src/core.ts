@@ -426,15 +426,25 @@ export class CustomerService {
   private knownStore(f: Flow) {
     return this.vault.get<{storeId: string; firstStoreId: string; firstConnection?: string; connection?: string}>("ask-store:" + digest(f.connectionRef));
   }
+  private firstConnectionKey(f: Flow, storeId: string) {
+    return "ask-first-connection:" + digest([f.connectionRef, storeId]);
+  }
   private recordStore(f: Flow, cap: any, connection = cap.ucp_connection) {
     if (this.temporaryBinding(cap)) return;
     const known = this.knownStore(f);
     if (!known && !f.ask && !cap.methods.some((m:any) => m.method === ASK_METHOD)) return;
     const current = connection ? digest(connection) : undefined;
-    if (known?.storeId === cap.store_id && (!current || current === known?.connection)) return;
-    // Chats that predate discovery may adopt only the first observed store
-    // and generation, even if another chat discovers several before they resume.
     const firstStoreId = known?.firstStoreId ?? cap.store_id;
+    // The original record holds the first store's pin. Later stores sharing
+    // the same PAP company each need their own, including after a restart.
+    const rememberFirst = (storeId: string, generation?: string) => {
+      if (!generation || storeId === firstStoreId) return;
+      const key = this.firstConnectionKey(f, storeId);
+      if (!this.vault.get<string>(key)) this.vault.set(key, generation);
+    };
+    if (known) rememberFirst(known.storeId, known.connection);
+    if (known?.storeId === cap.store_id && (!current || current === known?.connection)) return;
+    rememberFirst(cap.store_id, current);
     const firstConnection = known?.firstConnection ??
       (known?.storeId === firstStoreId ? known?.connection : undefined) ??
       (cap.store_id === firstStoreId ? current : undefined);
@@ -463,7 +473,8 @@ export class CustomerService {
     // Compare the generation only after both reads, so a restored binding can recover.
     const known = this.checkStoreIdentity(f);
     const expected = f.ask?.connectionDigest ??
-      (f.ask?.last && known?.storeId === known?.firstStoreId ? known?.firstConnection : undefined);
+      (f.ask?.last && known ? (known.storeId === known.firstStoreId
+        ? known.firstConnection : this.vault.get<string>(this.firstConnectionKey(f, known.storeId))) : undefined);
     if ((expected && expected !== known?.connection) ||
         (known?.connection && f.connection && digest(f.connection) !== known.connection))
       fail("STORE_BINDING_MISMATCH");

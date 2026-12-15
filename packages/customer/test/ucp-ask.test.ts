@@ -775,9 +775,17 @@ for (const catalog of [false, true]) for (const lost of [false, true]) test(
   });
 
 for (const catalog of [false, true]) for (const lost of [false, true]) {
-  test('Ask before discovery cannot skip the first known generation, catalog='+catalog+' lost='+lost, async () => {
+  for (const replaced of [false,true]) test(
+    'Ask cannot skip the first generation, catalog='+catalog+' lost='+lost+' replaced='+replaced, async () => {
     const f = fixture(true, catalog);
     const site = 'first.example';
+    if (replaced) {
+      f.legacy('previous');
+      f.legacyConnection(7);
+      await f.service().connect('previous',site);
+      f.legacy('physical');
+      f.legacyConnection(0);
+    }
     const {flowId} = await f.service().connect('initial', site);
     const ask = (callId:string) => f.service().tool('initial', 'frontvia_ask',
       {action:'ask',flowId,query:'Material?'}, callId);
