@@ -871,3 +871,44 @@ test('the order detail carries only confirmed amounts in its own currency',async
    assert.equal(response.result.data.payment_summary,undefined);
  }
 });
+
+test('read-only Ask cannot bind a legacy cart to a newly advertised Store Context',async()=>{
+  const f=fixture();
+  const status=f.sdk.status, operations=f.sdk.operations, request=f.sdk.request;
+  const capability='dev.ucp.common.ask';
+  f.sdk.status=async()=>{
+    const r=await status();
+    if(r.ok) (r.value as any).companies[0].ucpCapabilities.push(capability);
+    return r;
+  };
+  f.sdk.operations=async()=>{
+    const r=await operations();
+    if(r.ok) (r.value as any[]).push({companyRef:'shop',operationRef:'ask',operationId:'ask_business',
+      method:'POST',channel:'ucp',askBinding:'a'.repeat(64)});
+    return r;
+  };
+  f.sdk.request=async(input:any)=>{
+    if(input.operationRef==='ask') return {ok:true,value:{status:200,body:{
+      ucp:metadata(capability),answer:{plain:'Ceramic'}}}};
+    const r=await request(input);
+    if(r.ok && input.operationRef==='commerce.capabilities.get')
+      (r.value as any).body.result.data.store_id='physical-shop';
+    return r;
+  };
+  const c=await cartFlow(f);
+  const original=c.flow();
+  assert.equal(original.connection,null);
+  f.useContext();
+  f.replaceCartId();
+  const reconnect=()=>c.service.connect('chat','shop.example');
+  await assert.rejects(reconnect(),{code:'STORE_BINDING_MISMATCH'});
+  const reply=await c.service.tool('chat','frontvia_ask',
+    {action:'ask',flowId:c.flowId,query:'Material?'},'question');
+  assert.equal(reply.answer,'Ceramic');
+  assert.deepEqual(c.flow().cart,original.cart);
+  assert.equal(c.flow().connection,null);
+  await assert.rejects(reconnect(),{code:'STORE_BINDING_MISMATCH'});
+  f.changeGeneration();
+  await assert.rejects(c.service.tool('chat','frontvia_ask',
+    {action:'ask',flowId:c.flowId,query:'And the lid?'},'next'),{code:'STORE_BINDING_MISMATCH'});
+});

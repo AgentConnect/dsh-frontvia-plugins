@@ -743,3 +743,33 @@ for (const catalog of [false,true]) for (const retry of [false,true]) test(
     if (retry) assert.deepEqual(f.history[1],f.history[0]);
     else assert.deepEqual(f.history[1]?.body.conversation,{id:"server-1"});
   });
+
+for (const catalog of [false, true]) for (const lost of [false, true]) test(
+  'temporary Ask pins the shared generation across restarts, catalog='+catalog+' lost='+lost, async () => {
+    const f = fixture(true, catalog);
+    const shop = "first.example";
+    f.legacy("physical");
+    f.legacyConnection(1);
+    await f.service().connect("A",shop);
+    f.legacy("");
+    f.legacyConnection(0);
+    const {flowId} = await f.service().connect("B",shop);
+    const ask = (id:string) => f.service().tool("B","frontvia_ask",
+      {action:"ask",flowId,query:"Material?"},id);
+    if (lost) {
+      f.loseReceipt();
+      await assert.rejects(ask("first"),{code:"PAP_REQUEST_UNCERTAIN"});
+    } else await ask("first");
+    f.legacy("physical");
+    f.legacyConnection(2);
+    await f.service().connect("C",shop);
+    const turn = lost ? "first" : "second";
+    await assert.rejects(ask(turn),{code:"STORE_BINDING_MISMATCH"});
+    await assert.rejects(f.service().connect("B",shop),{code:"STORE_BINDING_MISMATCH"});
+    assert.equal(f.history.length,1);
+    f.legacyConnection(1);
+    if (!lost) await f.service().connect("B",shop);
+    await ask(turn);
+    if (lost) assert.deepEqual(f.history[1],f.history[0]);
+    else assert.deepEqual(f.history[1]?.body.conversation,{id:"server-1"});
+  });

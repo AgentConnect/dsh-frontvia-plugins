@@ -110,6 +110,7 @@ export type Flow = {
   ask?: {
     // When shopping is withdrawn, retain the last known owner of this chat.
     storeId?: string;
+    connectionDigest?: string;
     conversation?: AskConversation & { sessionKey: string };
     last?: { callId: string; operationRef: string; sessionKey: string; idempotencyKey: string; conversation?: AskConversation; issuedAt: number };
   };
@@ -443,15 +444,23 @@ export class CustomerService {
     this.recordStore(f, cap);
     return cap;
   }
-  private checkKnownStore(f: Flow, candidate?: string) {
+  private checkStoreIdentity(f: Flow, candidate?: string) {
     const known = this.knownStore(f);
     const temporary = askOnly(f) || (f.capabilities && this.temporaryBinding(f.capabilities));
     // Chats started before the first real discovery can adopt that store only.
     const expected = temporary ? f.ask?.storeId ?? (f.ask?.last ? known?.firstStoreId : undefined) : f.storeId;
-    if (known && ((candidate && known.storeId !== candidate) || (expected && known.storeId !== expected) ||
-        (f.connection && known.connection && digest(f.connection) !== known.connection)))
+    if (known && ((candidate && known.storeId !== candidate) || (expected && known.storeId !== expected)))
       fail("STORE_BINDING_MISMATCH");
-    return known?.storeId;
+    return known;
+  }
+  private checkKnownStore(f: Flow) {
+    // Legacy discovery reads the store and the selected generation separately.
+    // Compare the generation only after both reads, so a restored binding can recover.
+    const known = this.checkStoreIdentity(f);
+    if (known?.connection && ((f.ask?.connectionDigest && f.ask.connectionDigest !== known.connection) ||
+        (f.connection && digest(f.connection) !== known.connection)))
+      fail("STORE_BINDING_MISMATCH");
+    return known;
   }
   private async currentCapabilities(f: Flow, fresh = false, bindStore = false) {
     if (fresh) this.catalogCache.clear();
@@ -468,7 +477,7 @@ export class CustomerService {
     const upgradeAsk = this.canAdoptStore(f, cap);
     // Check the old flow before either Store Context or legacy discovery replaces its ID.
     if (f.ask && (askOnly(f) || syntheticStore || upgradeAsk))
-      this.checkKnownStore(f, this.temporaryBinding(cap) ? undefined : cap.store_id);
+      this.checkStoreIdentity(f, this.temporaryBinding(cap) ? undefined : cap.store_id);
     if (configured && configured !== cap.store_id) {
       if (!this.temporaryBinding(cap)) this.rejectBinding(f);
       fail("STORE_BINDING_MISMATCH");
@@ -625,6 +634,7 @@ export class CustomerService {
         f.capabilities = cap;
         const selected = await this.selectedConnection(f);
         if (selected) this.recordStore(f, cap, selected);
+        if (f.ask) this.checkKnownStore(f);
         if (f.connection && selected && canonical(f.connection) !== canonical(selected))
           this.rejectBinding(f, "CONNECTION_GENERATION_CHANGED");
         if (conflicted) {
@@ -941,19 +951,17 @@ export class CustomerService {
     const configured = this.config.sites.find(site => site.siteId === f.siteId)?.storeId;
     if (configured && configured !== cap.store_id) this.rejectBinding(f);
     const upgrade = this.canAdoptStore(f, cap);
-    if (upgrade) this.checkKnownStore(f, cap.store_id);
+    if (upgrade) this.checkStoreIdentity(f, cap.store_id);
     if (!upgrade && cap.store_id !== f.storeId) this.rejectBinding(f);
     const live = cap.ucp_connection ?? await this.selectedConnection({...f, capabilities: cap}, signal);
     if (live) this.recordStore(f, cap, live);
     if (f.connection && (!live || canonical(f.connection) !== canonical(live))) this.rejectBinding(f);
-    // A real store can start advertising its connection after connect().
-    // Persist that first generation before sending even an uncertain Ask.
-    if (upgrade || (!f.connection && live)) {
-      if (upgrade) {
-        f.storeId = cap.store_id;
-        f.capabilities = cap;
-      }
-      f.connection = live ?? null;
+    // Ask may learn a generation, but only shopping can bind a cart or checkout.
+    if (f.ask?.connectionDigest && !live) this.rejectBinding(f);
+    this.checkKnownStore(f);
+    if (upgrade) {
+      f.storeId = cap.store_id;
+      f.capabilities = cap;
       this.save(f);
     }
     if (this.vault.get<boolean>(key)) this.vault.set(key, false);
@@ -967,7 +975,14 @@ export class CustomerService {
       fail("UCP_ASK_UNAVAILABLE");
     await this.verifyAskStore(f, signal);
     const state = f.ask ??= {};
-    state.storeId = this.checkKnownStore(f);
+    const known = this.checkKnownStore(f);
+    state.storeId = known?.storeId ?? state.storeId;
+    // Even a catalog-only chat inherits the last verified generation. Persist
+    // it before dispatch, including a retry that learns it for the first time.
+    if (!state.connectionDigest && known?.connection) {
+      state.connectionDigest = known.connection;
+      this.save(f);
+    }
     const invocationKey = digest(callId);
     const fingerprint = digest({ method: ASK_METHOD, query, ids: ids ?? [] });
     const prior = f.invocations?.[invocationKey];
