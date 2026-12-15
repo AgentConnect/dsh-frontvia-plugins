@@ -147,28 +147,6 @@ test("Customer Ask isolates merchant, topic, operation changes, and owner identi
   assert.equal(f.history.length, 4);
 });
 
-test("Customer cannot replay an uncertain Ask on changed merchant routing", async () => {
-  const f = fixture();
-  const first = f.service();
-  const { flowId } = await first.connect("topic", "first.example");
-  await first.tool("topic", "frontvia_ask", {action: "ask", flowId, query: "What material is it?"}, "initial");
-  const follow = {action: "ask", flowId, query: "What about its lid?"};
-  f.loseReceipt();
-  await assert.rejects(first.tool("topic", "frontvia_ask", follow, "follow"), {code: "PAP_REQUEST_UNCERTAIN"});
-  assert.deepEqual(f.history[1]?.body.conversation, {id: "server-1"});
-
-  f.changeRoute();
-  const restarted = f.service();
-  await assert.rejects(restarted.tool("topic", "frontvia_ask", follow, "follow"), {code: "UCP_ASK_ROUTE_CHANGED"});
-  assert.equal(f.history.length, 2, "No replay is sent to the replacement route");
-
-  await restarted.tool("topic", "frontvia_ask", follow, "explicit-new-call");
-  const newTurn = f.history[2]!;
-  assert.equal(newTurn.operationRef, "new:shop-1");
-  assert.deepEqual(newTurn.body, {query: follow.query});
-  assert.notEqual(newTurn.idempotencyKey, f.history[1]?.idempotencyKey);
-});
-
 test("Customer on a PAP client without Ask keeps shopping available and never falls back to consultation", async () => {
   const f = fixture(false);
   const service = f.service();
@@ -399,29 +377,58 @@ test("new chats use rediscovered shopping capabilities even without a discovery 
   assert.deepEqual(chat.capabilities.methods.map((m:any)=>m.method), ["ucp.ask"]);
 });
 
-test("Ask retries cannot cross a session replacement or renewal, even after restart", async () => {
-  for (const change of ["renew", "replace"] as const) {
-    for (const uncertain of [false, true]) {
-      const f = fixture();
-      const service = f.service();
-      const {flowId} = await service.connect("topic","first.example");
-      const ask = {action:"ask", flowId, query:"What material?"};
-      await service.tool("topic", "frontvia_ask", ask, "initial");
-      const follow = {...ask, query:"And the lid?"};
+// Recreate Customer on every call, retaining the persisted flow and merchant ledger.
+for (const scenario of ["direct", "return without catalog", "return with catalog"] as const) for (const uncertain of [false, true])
+  for (const change of ["restore", "renew", "replace", "switchBinding", "changeRoute"] as const) test(
+    "Ask retry: "+scenario+" "+change+" uncertain="+uncertain, async () => {
+      const f = fixture(true, scenario !== "return without catalog");
+      const site = "first.example";
+      const select = (store:string, generation:number) => {
+        f.legacy(store);
+        f.legacyConnection(generation);
+      };
+      if (scenario !== "direct") select("A", 1);
+      const {flowId} = await f.service().connect("topic", site);
+      const ask = (call:string, query = "And the lid?") =>
+        f.service().tool("topic", "frontvia_ask", {action:"ask", flowId, query}, call);
+      await ask("initial", "What material?");
       if (uncertain) f.loseReceipt();
-      const request = service.tool("topic","frontvia_ask",follow,"follow");
-      if (uncertain) await assert.rejects(request,{code:"PAP_REQUEST_UNCERTAIN"});
+      const request = ask("follow");
+      if (uncertain) await assert.rejects(request, {code:"PAP_REQUEST_UNCERTAIN"});
       else await request;
-      f[change]();
-      const restart = f.service();
-      await assert.rejects(restart.tool("topic","frontvia_ask",follow,"follow"),{code:"UCP_ASK_SESSION_CHANGED"});
-      assert.equal(f.history.length, 2);
-      await restart.tool("topic","frontvia_ask",follow,"new");
-      assert.equal(f.history[2]!.body.conversation, undefined);
-      assert.notEqual(f.history[2]!.idempotencyKey,f.history[1]!.idempotencyKey);
-    }
-  }
-});
+      assert.deepEqual(f.history[1]!.body.conversation, {id:"server-1"});
+
+      if (scenario !== "direct") {
+        select("B", 7);
+        await f.service().connect("other", site);
+        await assert.rejects(ask("follow"), {code:"STORE_BINDING_MISMATCH"});
+        select("", 0);
+        await assert.rejects(ask("follow"), {code:"STORE_BINDING_MISMATCH"});
+        select("A", 1);
+        await f.service().connect("topic", site);
+        f.block(true);
+        await assert.rejects(ask("follow"), {code:"UCP_ASK_UNAVAILABLE"});
+        assert.equal(f.history.length, 2);
+        f.block(false);
+      }
+
+      if (change === "restore") {
+        await ask("follow");
+        assert.deepEqual(f.history[2], f.history[1]);
+        assert.equal(f.replies.size, 2);
+        await ask("new", "How do I clean it?");
+        assert.deepEqual(f.history[3]!.body.conversation, {id:"server-2"});
+      } else {
+        f[change]();
+        const code = change === "changeRoute" ? "UCP_ASK_ROUTE_CHANGED" : "UCP_ASK_SESSION_CHANGED";
+        await assert.rejects(ask("follow"), {code});
+        assert.equal(f.history.length, 2);
+        await ask("new");
+        assert.equal(f.history[2]!.operationRef, change === "changeRoute" ? "new:shop-1" : "ask:shop-1");
+        assert.deepEqual(f.history[2]!.body, {query:"And the lid?"});
+        assert.notEqual(f.history[2]!.idempotencyKey, f.history[1]!.idempotencyKey);
+      }
+    });
 
 test("a session renewed during Ask delivery cannot install the old conversation", async () => {
   const f = fixture();

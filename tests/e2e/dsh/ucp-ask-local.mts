@@ -19,7 +19,7 @@ assert(FRONTVIA_PAP_TEST_PACKAGE_ROOT && settingsPath, 'Set PAP source root and 
 const papRoot = resolve(FRONTVIA_PAP_TEST_PACKAGE_ROOT)
 const { fixture } = await import(pathToFileURL(join(papRoot, 'tests/helpers/product-fixture.ts')).href)
 const { SafeHttpsTransport } = await import(pathToFileURL(join(papRoot, 'src/network.ts')).href)
-const { origin: merchant, disabledOrigin: disabledMerchant, platformProfile, ca, scratch } = JSON.parse(await readFile(settingsPath, 'utf8'))
+const { origin: merchant, disabledOrigin: disabledMerchant, platformProfile, ca, scratch, askAgent } = JSON.parse(await readFile(settingsPath, 'utf8'))
 const platform = new URL(platformProfile).origin
 const origins = [merchant, disabledMerchant, platform]
 assert(origins.every(origin => new URL(origin).protocol === 'https:'))
@@ -192,6 +192,25 @@ test('DSH buyer Agent discovers and continues a public UCP Ask against the test 
   const beforeStaleReplay = asked().length
   assert.equal((await ask(topic, flowId, question, initialCallId)).error?.code, 'UCP_ASK_CALL_SUPERSEDED')
   assert.equal(asked().length, beforeStaleReplay, 'Replaying a superseded call cannot append to the conversation')
+
+  // The catalog contains material and capacity, but only the published guide has care instructions.
+  if (process.env.FRONTVIA_TEST_ASK_AGENT === '1') assert.equal(askAgent, true, 'The Agent fixture must be active')
+  const careQuery = 'How should I wash the Trail Mug?'
+  const care = await ask(topic, flowId, careQuery)
+  assert(!care.error, JSON.stringify(care.error))
+  assert.equal(care.source, 'merchant')
+  assert.equal(care.untrusted, true)
+  const careTurn = asked().at(-1)!
+  assert.equal(careTurn.status, 200)
+  assert.equal(careTurn.body?.query, careQuery)
+  assert.equal((careTurn.body?.conversation as { id: string })?.id, initial.conversation.id)
+  assert.equal(careTurn.conversation?.id, initial.conversation.id)
+  assert.equal(care.answer, careTurn.answer?.plain)
+  if (askAgent) {
+    assert.match(care.answer ?? '', /Published excerpt\s*·\s*Care guide\s+Hand wash only\./i)
+  } else {
+    assert.doesNotMatch(care.answer ?? '', /Hand wash only/i)
+  }
 
   const policy = await ask(topic, flowId, 'What is your return policy?')
   assert(!policy.error, JSON.stringify(policy.error))
