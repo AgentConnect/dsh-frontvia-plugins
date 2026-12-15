@@ -280,6 +280,7 @@ test('DSH buyer Agent discovers and continues a public UCP Ask against the test 
   for (const request of asked()) {
     assert.equal(new URL(request.address).origin, merchant)
     assert(!Object.hasOwn(request.body!, 'expectedAskBinding'))
+    assert(!Object.hasOwn(request.body!, 'expectedAskDiscoveryGeneration'))
     assertSignedAsk(request.headers, request.address, pap.host.identity.publicKey)
   }
   unregisterCustomer()

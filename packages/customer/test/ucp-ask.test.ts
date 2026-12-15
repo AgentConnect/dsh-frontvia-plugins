@@ -25,7 +25,7 @@ function fixture(available = true, shopping = true) {
     domain, companyId: `https://${domain}`, companyRef: `shop-${index+1}`,
     ucpCapabilities: available ? [capability] : [],
   }));
-  const history: {operationRef: string; idempotencyKey: string; body: Record<string, unknown>}[] = [];
+  const history: {operationRef: string; idempotencyKey: string; body: Record<string, unknown>; expectedAskDiscoveryGeneration?: number}[] = [];
   const replies = new Map<string, unknown>();
   let reply: {status: number; body: unknown} | undefined;
   let contextStore = "";
@@ -920,6 +920,130 @@ test("Ask stops before disclosing follow-ups or retries to a replacement store",
     await restart.tool("topic","frontvia_ask",args,"next");
     assert.deepEqual(f.history[1]!.body.conversation,{id:"server-1"});
   }
+});
+
+// PAP can rediscover Shopping while reusing the same Common endpoint and session.
+function discoveryFixture() {
+  const f = fixture();
+  f.addShopping("original");
+  const {status} = f.sdk;
+  const generations = [1, 1];
+  f.sdk.status = async () => {
+    const result = structuredClone(await status());
+    if (result.ok) (result.value as {companies: {discoveryGeneration: number}[]}).companies
+      .forEach((company, index) => { company.discoveryGeneration = generations[index]; });
+    return result;
+  };
+  return {...f, generations};
+}
+
+for (const scenario of ["follow-up", "lost retry", "legacy list", "same store", "other company",
+  "unstable", "cancel status", "cancel catalog", "cancel context"] as const) {
+  test("Ask verifies the current discovery before sending: " + scenario, async t => {
+    const f = discoveryFixture(), service = f.service();
+    if (scenario === "legacy list") {
+      f.addShopping("");
+      f.legacy("original");
+      f.legacyConnection(1);
+    }
+    const {flowId} = await service.connect("topic","first.example");
+    const ask = await dshAsk(t, service, flowId);
+    assert((await ask("show", "Show mugs")).answer);
+    const sort = ["sort", "Sort by price"] as const;
+    if (scenario === "lost retry") {
+      f.loseReceipt();
+      assert.equal((await ask(...sort)).error.code, "PAP_REQUEST_UNCERTAIN");
+    }
+    const count = f.history.length;
+    const {request, status, operations} = f.sdk;
+    let contexts = 0, catalogs = 0, readsAfterCancel = 0;
+    const cancel = new AbortController();
+    f.sdk.status = async () => {
+      if (cancel.signal.aborted) readsAfterCancel++;
+      if (scenario === "cancel status") cancel.abort();
+      return status();
+    };
+    f.sdk.operations = async () => {
+      if (cancel.signal.aborted) readsAfterCancel++;
+      // The first catalog refreshes the tool, the second locates Store Context.
+      if (scenario === "cancel catalog" && ++catalogs === 2) cancel.abort();
+      return operations();
+    };
+    f.sdk.request = async (input, signal) => {
+      if (cancel.signal.aborted) readsAfterCancel++;
+      const result = await request(input, signal);
+      const route = scenario === "legacy list" ? "commerce.connections.list" : "context:shop-1";
+      if ((input as {operationRef:string}).operationRef === route && (++contexts === 1 || scenario === "unstable")) {
+        // The old context has returned, but the next status already reports the change.
+        f.generations[scenario === "other company" ? 1 : 0]++;
+        if (scenario === "follow-up" || scenario === "lost retry") f.addShopping("replacement");
+        if (scenario === "legacy list") f.legacy("replacement");
+        if (scenario === "cancel context") cancel.abort();
+      }
+      return result;
+    };
+    if (scenario === "other company" || scenario === "same store") {
+      assert((await ask(...sort)).answer);
+      assert.equal(contexts, scenario === "other company" ? 1 : 2);
+      assert.equal(f.history.length, count + 1);
+    } else {
+      if (scenario.startsWith("cancel")) {
+        await assert.rejects(ask(...sort, cancel.signal), /tool call aborted/);
+        assert.equal(readsAfterCancel, 0);
+      } else {
+        assert.equal((await ask(...sort)).error?.code, "STORE_BINDING_MISMATCH");
+        if (scenario === "unstable") assert.equal(contexts, 2, "bounded metadata reads");
+        if (scenario === "legacy list") f.legacy("original");
+        else f.addShopping("original");
+        f.generations[0]++;
+      }
+      assert.equal(f.history.length, count, "no Ask was sent using the old context");
+      Object.assign(f.sdk, {request, status, operations});
+      const resumed = await dshAsk(t, f.service(), flowId);
+      assert((await resumed(...sort)).answer);
+      if (scenario === "lost retry") {
+        assert.equal(f.history.at(-1)!.idempotencyKey, f.history[1].idempotencyKey);
+        assert.deepEqual(f.history.at(-1)!.body, f.history[1].body);
+      }
+    }
+    const last = f.history.at(-1)!;
+    assert.deepEqual(last.body, {query:sort[1],conversation:{id:"server-1"}});
+    assert.equal(last.expectedAskDiscoveryGeneration, f.generations[0]);
+  });
+}
+
+for (const atSdk of [false, true]) test("Ask holds the store discovery through PAP handoff, at SDK=" + atSdk, async t => {
+  const f = discoveryFixture(), service = f.service();
+  const {flowId} = await service.connect("topic","first.example");
+  const ask = await dshAsk(t, service, flowId);
+  assert((await ask("show", "Show mugs")).answer);
+  const binding = service.pap.askBinding!.bind(service.pap);
+  const {request} = f.sdk;
+  let handoffs = 0;
+  service.pap.askBinding = async (...args) => {
+    const result = await binding(...args);
+    if (!atSdk) f.generations[0] = 2;
+    return result;
+  };
+  f.sdk.request = async (input, signal) => {
+    const send = input as {operationRef:string;expectedAskDiscoveryGeneration?:number};
+    if (send.operationRef === "ask:shop-1") {
+      handoffs++;
+      if (atSdk) f.generations[0] = 2;
+      if (send.expectedAskDiscoveryGeneration === 1 && f.generations[0] === 2)
+        return {ok:false,error:{code:"state_conflict",phase:"prepare",businessRequest:"not_sent"}};
+    }
+    return request(input, signal);
+  };
+  const sort = ["sort", "Sort by price"] as const;
+  assert.equal((await ask(...sort)).error?.code, "PAP_STATE_CONFLICT");
+  assert.equal(handoffs, atSdk ? 1 : 0);
+  assert.equal(f.history.length, 1);
+  const key = service.flow("topic", flowId).ask!.last!.idempotencyKey;
+  const resumed = await dshAsk(t, f.service(), flowId);
+  assert((await resumed(...sort)).answer);
+  assert.equal(f.history[1].idempotencyKey, key);
+  assert.deepEqual(f.history[1].body.conversation, {id:"server-1"});
 });
 
 test("Ask cannot retry after PAP switches the operation between two unchanged live sessions", async () => {

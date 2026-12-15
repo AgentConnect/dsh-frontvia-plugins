@@ -17,10 +17,11 @@ export class Pap03Business implements PapPort {
   private publicState:any={state:'unconfigured'};
   constructor(private readonly pap:PapOperationsClient){this.transport=new Pap03Transport(pap);}
   // PAP permissions can change without a new discovery generation.
-  async refresh(reloadOperations = false){
-    await this.refreshCatalog(reloadOperations);
+  async refresh(reloadOperations = false, signal?:AbortSignal){
+    await this.refreshCatalog(reloadOperations, signal);
   }
   private async refreshCatalog(reloadOperations: boolean, signal?:AbortSignal){
+    signal?.throwIfAborted();
     this.readinessError=undefined;
     const result=await this.pap.status();
     if(!result.ok){this.epoch='';this.publicState={state:result.error.code};this.readinessError=new PapRequestError(result.error);return;}
@@ -98,6 +99,12 @@ export class Pap03Business implements PapPort {
     const {store}=this.current(ref);
     return store.catalogOnly === true && store.companyRef !== storeId;
   }
+  askDiscoveryGeneration(ref:string):number|undefined {
+    const {store}=this.current(ref);
+    const company=this.publicState.companies?.find((c:any)=>c.companyRef===store.companyRef);
+    const generation=company?.discoveryGeneration;
+    return Number.isSafeInteger(generation) && generation>0 ? generation : undefined;
+  }
   async askBinding(ref:string,signal?:AbortSignal){
     signal?.throwIfAborted();
     const catalog=await this.refreshCatalog(false, signal);
@@ -114,9 +121,13 @@ export class Pap03Business implements PapPort {
     const send = (target:StoreConnection) => this.transport.request(target,method,params as Record<string,unknown>,
       signal, () => { askDispatched = true; });
     try {
-      if (method === ASK_METHOD) signal?.throwIfAborted();
-      await this.refreshCatalog(false, method === ASK_METHOD ? signal : undefined);
+      const readSignal = method === ASK_METHOD || method === 'commerce.capabilities.get' ||
+        method === 'commerce.connections.list' ? signal : undefined;
+      await this.refreshCatalog(false, readSignal);
       const {store}=this.current(ref);
+      if (method === ASK_METHOD &&
+          (params as {expectedAskDiscoveryGeneration?:number}).expectedAskDiscoveryGeneration !== this.askDiscoveryGeneration(ref))
+        throw new PapRequestError({code:'state_conflict'});
       let result: unknown;
       try {
         result = await send(store);
@@ -144,7 +155,7 @@ export class Pap03Business implements PapPort {
         if(current.operationRef!==expected.expectedOperationRef) fail('UCP_ASK_ROUTE_CHANGED');
         if(current.sessionKey!==expected.expectedSessionKey) fail('UCP_ASK_SESSION_CHANGED');
       } else {
-        await this.refresh();
+        await this.refresh(false, readSignal);
         this.current(ref);
       }
       return result;

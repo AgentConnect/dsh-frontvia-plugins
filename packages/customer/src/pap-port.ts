@@ -16,7 +16,8 @@ export interface PapPort {
   capabilityCacheKey?(ref:string):string;
   prepareDomain?(domain:string,reuse?:boolean):Promise<void>;
   askBinding?(ref:string,signal?:AbortSignal):Promise<{operationRef:string;sessionKey:string}>;
+  askDiscoveryGeneration?(ref:string):number|undefined;
   catalogWithoutBinding?(ref:string,storeId:string):boolean;
-  refresh?(reloadOperations?: boolean):Promise<void>;
+  refresh?(reloadOperations?: boolean,signal?:AbortSignal):Promise<void>;
   hostedPayment?(ref:string,link:string,checkoutId:string):Promise<any>;
 }

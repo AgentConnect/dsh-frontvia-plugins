@@ -66,7 +66,7 @@ pnpm build
 
 ## 本地试用 UCP Ask
 
-Ask 提供公开商品和政策问答。当前 npm 锁定的 PAP `0.2.3` 继续支持原有购物流程。试用 Ask 时使用同时支持 `ask_business` 和 `askBinding` 的本地 PAP 源码构建，并在隔离 DSH 测试 Profile 中沿用现有 `businessConsumers` 配置。
+Ask 提供公开商品和政策问答。当前 npm 锁定的 PAP `0.2.3` 继续支持原有购物流程。试用 Ask 时使用支持 `ask_business`、`askBinding` 和本地请求字段 `expectedAskDiscoveryGeneration` 的 PAP 源码构建，并在隔离 DSH 测试 Profile 中沿用现有 `businessConsumers` 配置。
 
 ```sh
 (cd /absolute/path/to/dsh-pap && npm ci && npm run build)
@@ -78,6 +78,8 @@ pnpm check
 在测试 Profile 的 PAP `ucpPlatformProfileUrl` 指向的平台 UCP 描述中，为 `2026-08-25` 添加 `ucp.services["dev.ucp.common"]` 的 REST 声明和 `ucp.capabilities["dev.ucp.common.ask"]` 的同版本声明。测试商家的 `/.well-known/ucp` 也须声明这两项，并在 Common REST 中提供同源 `endpoint`。现有购物能力继续使用各自的服务声明。
 
 用 `frontvia_connection` 连接已启用 Ask 的测试店铺，确认返回 `ucp.ask`。接着调用 `frontvia_ask`，传 `action: "ask"`、原 `flowId`、`query` 和可选 `product_ids`。同一聊天和店铺沿用返回的 `flowId` 续问。答复和相关链接来自商家。Ask 记录在原聊天中查看。若店铺绑定不一致，Customer 会停止发送问题。若 PAP 改绑会话，用户需要重新提问，新问题不会携带旧会话。
+
+若验店期间 PAP 重新发现了目标公司，Customer 会重新核对一次店铺和连接。若店铺已更换或发现代次持续变化，本次提问停止。PAP 在发送前也会核对本次验店的发现代次，其他公司的刷新不影响本次提问。该字段只在本地使用，不发给商家。
 
 商家可能在同一会话 ID 下更新商品列表。若响应丢失或宿主截断答复，后续新问题不会沿用该列表。重试原调用会保留原幂等键和请求上下文，完整交付答复后即可续问。浏览商品不会覆盖已交付的问答上下文。若 PAP 明确确认这次请求未发出，且店铺和会话绑定仍一致，可继续追问之前完整展示的列表。
 

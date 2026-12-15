@@ -107,6 +107,7 @@ export class Pap03Transport {
     const aftersales=Object.hasOwn(aftersalesMethods,method)?aftersalesMethods[method as keyof typeof aftersalesMethods]:undefined;
     if(!aftersales&&method!==ASK_METHOD&&!/^(commerce|consultation|knowledge)\./.test(method))throw new Error('METHOD_NOT_ADVERTISED');
     const operations=await this.operations(store.companyRef);
+    if (method === 'commerce.capabilities.get' || method === 'commerce.connections.list') signal?.throwIfAborted();
     if(aftersales){
       const exact=operations.filter(op=>op.operationId===method&&op.channel==='openapi'&&op.method===aftersales.method&&
         [...(op.pathParameters??[])].sort().join() === [...aftersales.path].sort().join());
@@ -139,7 +140,9 @@ export class Pap03Transport {
       signal?.throwIfAborted();
       // PAP checks the local precondition against its own dispatch snapshot.
       return requestAsk(route,params as AskInput,request=>{
-        const pinned = {...request, expectedAskBinding:route.askBinding};
+        const pinned = {...request, expectedAskBinding:route.askBinding,
+          ...(params.expectedAskDiscoveryGeneration !== undefined
+            ? {expectedAskDiscoveryGeneration:params.expectedAskDiscoveryGeneration} : {})};
         onAskDispatch?.();
         return this.send(pinned,signal,true);
       });

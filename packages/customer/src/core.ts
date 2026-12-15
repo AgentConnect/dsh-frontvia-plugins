@@ -921,7 +921,8 @@ export class CustomerService {
     stageAsk?: StageAsk,
   ) {
     this.views.clear();
-    await this.pap.refresh?.(name === "frontvia_ask" || name === "frontvia_connection");
+    await this.pap.refresh?.(name === "frontvia_ask" || name === "frontvia_connection",
+      name === "frontvia_ask" ? signal : undefined);
     if ((name === "frontvia_consultation" || name === "frontvia_knowledge") && !this.consultation.owns(args.flowId)) {
       const parent=this.flow(sessionId,id.parse(args.flowId));
       const connected=await this.consultation.connect(sessionId,parent.siteId);
@@ -1012,7 +1013,18 @@ export class CustomerService {
     this.policy(f);
     if (!this.pap.askBinding || !this.pap.sites().find(site => site.id === f.siteId)?.description?.methods.includes(ASK_METHOD))
       fail("UCP_ASK_UNAVAILABLE");
-    await this.verifyAskStore(f, signal);
+    // Shopping can move to a different store while Common Ask retains both
+    // its route and its session. Recheck once if discovery changed while
+    // reading the store or the legacy connection list. Never replay Ask here.
+    let discovery = this.pap.askDiscoveryGeneration?.(f.connectionRef);
+    for (let attempt = 0; ; attempt++) {
+      await this.verifyAskStore(f, signal);
+      signal?.throwIfAborted();
+      const current = this.pap.askDiscoveryGeneration?.(f.connectionRef);
+      if (current === discovery) break;
+      if (current === undefined || attempt > 0) fail("STORE_BINDING_MISMATCH");
+      discovery = current;
+    }
     const state = f.ask ??= {};
     const known = this.checkKnownStore(f);
     state.storeId = known?.storeId ?? state.storeId;
@@ -1065,6 +1077,7 @@ export class CustomerService {
     try {
       reply = await this.pap.request(f.connectionRef, ASK_METHOD, {
         query, ids, expectedOperationRef: last.operationRef, expectedSessionKey: last.sessionKey,
+        expectedAskDiscoveryGeneration: discovery,
         idempotencyKey: last.idempotencyKey, conversation: last.conversation,
       }, signal);
     } catch (error) {
