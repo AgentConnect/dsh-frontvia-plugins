@@ -5,6 +5,8 @@ export interface BusinessSite {
 }
 export interface PapRequestOptions {
   maxResponseBytes?: number;
+  /** Synchronous local check at the final PAP SDK handoff. Never sent to the merchant. */
+  beforeDispatch?: () => void;
   /** A successful metadata read whose final PAP check failed can only disprove a binding. */
   onInterruptedMetadata?: (data: unknown) => void;
 }

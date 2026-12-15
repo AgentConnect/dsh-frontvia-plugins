@@ -101,12 +101,18 @@ export class Pap03Transport {
     return {operationRef:route.operationRef, sessionKey:route.askBinding};
   }
   async request(target:string|StoreConnection,method:string,params:Record<string,unknown>,signal?:AbortSignal,
-    onAskDispatch?: () => void):Promise<unknown> {
+    beforeDispatch?: () => void):Promise<unknown> {
     signal?.throwIfAborted();
     const store=typeof target==='string' ? this.stores.get(target)??await this.connect(target) : target;
     const aftersales=Object.hasOwn(aftersalesMethods,method)?aftersalesMethods[method as keyof typeof aftersalesMethods]:undefined;
     if(!aftersales&&method!==ASK_METHOD&&!/^(commerce|consultation|knowledge)\./.test(method))throw new Error('METHOD_NOT_ADVERTISED');
     const operations=await this.operations(store.companyRef);
+    // Route discovery and UCP request construction can both suspend. Recheck
+    // each handoff synchronously, including OpenAPI and UCP write retries.
+    const dispatch = (request:UcpRequest, ucp=false) => {
+      beforeDispatch?.();
+      return this.send(request,signal,ucp);
+    };
     if (method === 'commerce.capabilities.get' || method === 'commerce.connections.list') signal?.throwIfAborted();
     if(aftersales){
       const exact=operations.filter(op=>op.operationId===method&&op.channel==='openapi'&&op.method===aftersales.method&&
@@ -143,8 +149,7 @@ export class Pap03Transport {
         const pinned = {...request, expectedAskBinding:route.askBinding,
           ...(params.expectedAskDiscoveryGeneration !== undefined
             ? {expectedAskDiscoveryGeneration:params.expectedAskDiscoveryGeneration} : {})};
-        onAskDispatch?.();
-        return this.send(pinned,signal,true);
+        return dispatch(pinned,true);
       });
     }
     const ucpMethods=ucpBusinessMethods(operations);
@@ -200,7 +205,7 @@ export class Pap03Transport {
       const response = await this.send({ operationRef: routes[0]!.operationRef, path: { store_id,order_id,line_id,sha256 } as Record<string,string> }, signal);
       return response.body;
     }
-    const ucp=await requestUcp(method,params,operations,request=>this.send(request,signal,true));
+    const ucp=await requestUcp(method,params,operations,request=>dispatch(request,true));
     if(ucp!==undefined)return ucp;
     if((useUcp||params.ucp_protocol===true)&&!allowedLegacyMethod(method))throw new Error('UCP_OPERATION_UNAVAILABLE');
     const matches=operations.filter(o=>o.operationId===method);
@@ -215,7 +220,7 @@ export class Pap03Transport {
     } else if(operation.method==='POST')request={operationRef:operation.operationRef,body:params};
     else throw new Error('UNSUPPORTED_BUSINESS_MAPPING');
     signal?.throwIfAborted();
-    const body = (await this.send(request,signal)).body;
+    const body = (await dispatch(request)).body;
     if (method === 'commerce.capabilities.get' && !useUcp && Array.isArray(body?.result?.data?.methods)) {
       const data = body.result.data;
       const methods = data.methods.filter((entry: any) => entry?.method !== ASK_METHOD);

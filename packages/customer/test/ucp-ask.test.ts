@@ -1620,6 +1620,139 @@ for (const check of ["status", "operations"] as const) for (const changed of [tr
   });
 }
 
+// Pause at the operation lookup between the initial store check and the PAP
+// handoff. Another chat on the same site may learn a new binding in this gap.
+for (const change of ["store", "generation", "unchanged"] as const) {
+  test("Ask checks the last shopping observation before the SDK handoff: " + change, async t => {
+    const f = discoveryFixture();
+    const {flowId} = await f.service().connect("topic", "first.example");
+    const other = await f.service().connect("other", "first.example");
+    const service = f.service();
+    const ask = await dshAsk(t, service, flowId);
+    assert((await ask("show", "Show mugs")).answer);
+    const {request, operations} = f.sdk;
+    let interleaved = false;
+    f.sdk.request = async (input, signal) => {
+      const route = (input as {operationRef:string}).operationRef;
+      if (route === "search:shop-1")
+        return {ok:true, value:{status:200, body:{ucp:{version,status:"success"}, products:[]}}};
+      const result = await request(input, signal);
+      if (interleaved && change === "generation" && route === "context:shop-1" && result.ok)
+        (result.value as {body:{connection:{generation:number}}}).body.connection.generation = 2;
+      return result;
+    };
+    f.sdk.operations = async () => {
+      if (!interleaved && f.saved.get("flow:"+flowId).ask.last.callId === "price") {
+        interleaved = true;
+        if (change === "store") f.addShopping("replacement");
+        const browse = service.tool("other","frontvia_products",{action:"browse",flowId:other.flowId},randomUUID());
+        if (change === "unchanged") await browse;
+        else await assert.rejects(browse, {
+          code: change === "store" ? "STORE_BINDING_MISMATCH" : "CONNECTION_GENERATION_CHANGED",
+        });
+      }
+      return operations();
+    };
+    const next = () => ask("price", "Price of the second mug?");
+    const answer = await next();
+    assert(interleaved);
+    if (change !== "unchanged") {
+      assert.equal(answer.error?.code, "STORE_BINDING_MISMATCH");
+      assert.equal(f.history.length, 1, "the old conversation must not reach PAP");
+      f.addShopping("original");
+      Object.assign(f.sdk, {operations, request});
+      assert((await next()).answer);
+    } else assert(answer.answer);
+    assert.equal(f.history.length, 2);
+    assert.deepEqual(f.history[1].body.conversation, {id:"server-1"});
+  });
+}
+
+for (const change of ["observed", "withdrawn", "unobserved", "during dispatch", "lost response", "unchanged"] as const) {
+  test("cart creation checks the live legacy connection before the SDK handoff: " + change, async t => {
+    const f = discoveryFixture();
+    f.addShopping("");
+    f.legacy("physical");
+    f.legacyConnection(1);
+    const {request, operations} = f.sdk;
+    const creates: unknown[] = [];
+    let interleaved = false;
+    f.sdk.operations = async () => {
+      const result = await operations();
+      assert(result.ok && Array.isArray(result.value));
+      for (const id of ["create_cart", "get_cart"])
+        result.value.push({operationRef:id, operationId:id, companyRef:"shop-1",
+          channel:"ucp", method:id === "create_cart" ? "POST" : "GET"});
+      if (!interleaved && change === "during dispatch" && f.saved.get("flow:"+flowId)?.pending) {
+        interleaved = true;
+        f.legacyConnection(2);
+        await assert.rejects(service.tool("other","frontvia_ask",
+          {action:"ask",flowId:other.flowId,query:"Any mugs?"},randomUUID()), {code:"STORE_BINDING_MISMATCH"});
+      }
+      return result;
+    };
+    f.sdk.request = async (input, signal) => {
+      const route = (input as {operationRef:string}).operationRef;
+      if (route === "create_cart" || route === "get_cart") {
+        if (route === "create_cart") {
+          creates.push(structuredClone(input));
+          if (change === "lost response" && creates.length === 1)
+            return {ok:false,error:{code:"request_uncertain",businessRequest:"unknown"}};
+        }
+        return {ok:true,value:{status:200,etag:'"v1"',body:{ucp:{version},id:"cart-1",currency:"USD",
+          line_items:[{id:"line-1",item:{id:"variant-1",title:"Mug",price:1250},quantity:1,
+            totals:[{type:"subtotal",amount:1250},{type:"total",amount:1250}]}],
+          totals:[{type:"subtotal",amount:1250},{type:"total",amount:1250}]}}};
+      }
+      const result = await request(input, signal);
+      if (route === "commerce.capabilities.get" && result.ok)
+        (result.value as {body:{result:{data:Record<string,unknown>}}}).body.result.data.default_context =
+          {country:"US",currency:"USD",locale:"en-US"};
+      return result;
+    };
+    const service = f.service();
+    let flowId = "";
+    const other = await service.connect("other","first.example");
+    flowId = (await service.connect("topic","first.example")).flowId;
+    const ask = await dshAsk(t,service,flowId);
+    assert((await ask("show","Show mugs")).answer);
+    const add = () => service.tool("topic","frontvia_cart",
+      {action:"add",flowId,variant_id:"variant-1",quantity:1},"add");
+    if (change === "lost response") {
+      await assert.rejects(add(), {code:"PAP_REQUEST_UNCERTAIN"});
+      const pending = service.flow("topic",flowId).pending;
+      assert(pending);
+      f.legacyConnection(2);
+      await assert.rejects(service.retryCart("topic",flowId), {code:"STORE_BINDING_MISMATCH"});
+      assert.equal(creates.length, 1);
+      assert.equal(service.flow("topic",flowId).pending, pending);
+      f.legacyConnection(1);
+      const result = await service.retryCart("topic",flowId);
+      assert.equal(result.cart.id, "cart-1");
+      assert.equal(result.pending, false);
+      assert.equal(creates.length, 2);
+      assert.deepEqual(creates[1],creates[0]);
+      return;
+    }
+    if (change !== "unchanged") {
+      if (change !== "during dispatch") f.legacyConnection(2);
+      if (change === "observed" || change === "withdrawn")
+        assert.equal((await ask("price","Price?")).error?.code,"STORE_BINDING_MISMATCH");
+      if (change === "withdrawn") f.legacyConnection(0);
+      await assert.rejects(add(), {code:"STORE_BINDING_MISMATCH"});
+      if (change === "during dispatch") assert(interleaved);
+      assert.equal(creates.length, 0);
+      assert.equal(service.flow("topic",flowId).pending, undefined);
+      assert.equal(service.flow("topic",flowId).cart, undefined);
+      f.legacyConnection(1);
+    }
+    await add();
+    assert.equal(creates.length, 1);
+    assert.equal(service.flow("topic",flowId).cart?.id, "cart-1");
+    assert.equal(service.flow("topic",flowId).connection.generation, 1);
+  });
+}
+
 for (const via of ["card", "tool"] as const) {
   test("shopping cannot bind a different generation after Ask adopts Store Context: " + via, async t => {
     const f = discoveryFixture();

@@ -119,7 +119,10 @@ export class Pap03Business implements PapPort {
   async request(ref:string,method:string,params:unknown,signal?:AbortSignal,options?:PapRequestOptions){
     let askDispatched = false;
     const send = (target:StoreConnection) => this.transport.request(target,method,params as Record<string,unknown>,
-      signal, () => { askDispatched = true; });
+      signal, () => {
+        options?.beforeDispatch?.();
+        if (method === ASK_METHOD) askDispatched = true;
+      });
     try {
       const metadata = method === 'commerce.capabilities.get' || method === 'commerce.connections.list';
       const readSignal = method === ASK_METHOD || metadata ? signal : undefined;
