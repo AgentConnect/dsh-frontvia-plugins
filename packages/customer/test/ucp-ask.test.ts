@@ -937,6 +937,104 @@ function discoveryFixture() {
   return {...f, generations};
 }
 
+for (const source of ["context", "legacy store", "legacy connection"]) {
+  test("cancelled Ask keeps completed binding conflicts across withdrawal: " + source, async t => {
+    const f = discoveryFixture();
+    if (source !== "context") {
+      f.addShopping("");
+      f.legacy("original");
+      f.legacyConnection(1);
+    }
+    const {flowId} = await f.service().connect("topic", "first.example");
+    const ask = await dshAsk(t, f.service(), flowId);
+    assert((await ask("show", "Show mugs")).answer);
+    f.generations[0]++;
+    if (source === "context") f.addShopping("replacement");
+    else if (source === "legacy store") f.legacy("replacement");
+    else f.legacyConnection(2);
+    const cancel = new AbortController();
+    const route = source === "context" ? "context:shop-1" :
+      source === "legacy store" ? "commerce.capabilities.get" : "commerce.connections.list";
+    const {request, status, operations} = f.sdk;
+    let afterCancel = 0;
+    f.sdk.status = () => { if (cancel.signal.aborted) afterCancel++; return status(); };
+    f.sdk.operations = () => { if (cancel.signal.aborted) afterCancel++; return operations(); };
+    f.sdk.request = async (input, signal) => {
+      if (cancel.signal.aborted) afterCancel++;
+      const result = await request(input, signal);
+      // PAP can finish checking policy after receiving a valid store reply.
+      if ((input as {operationRef:string}).operationRef === route) cancel.abort();
+      return result;
+    };
+    const turn = ["price", "Price of the second one?"] as const;
+    await assert.rejects(ask(...turn, cancel.signal), /tool call aborted/);
+    assert.equal(afterCancel, 0);
+    Object.assign(f.sdk, {request, status, operations});
+    f.generations[0]++;
+    f.addShopping("");
+    f.legacy("");
+    f.legacyConnection(0);
+    const resumed = await dshAsk(t, f.service(), flowId);
+    assert.equal((await resumed(...turn)).error?.code, "STORE_BINDING_MISMATCH");
+    assert.equal((await resumed("new", "What about the first?")).error?.code, "STORE_BINDING_MISMATCH");
+    assert.equal(f.history.length, 1);
+    f.generations[0]++;
+    if (source === "context") f.addShopping("original");
+    else {
+      f.legacy("original");
+      f.legacyConnection(1);
+    }
+    assert((await resumed(...turn)).answer);
+    assert.deepEqual(f.history[1]?.body.conversation, {id:"server-1"});
+  });
+}
+
+for (const via of ["follow-up", "lost retry", "reconnect"]) for (const duringList of [false, true]) {
+  test("never pin a different discovery's first legacy connection on " + via + ", during list=" + duringList, async () => {
+    const f = discoveryFixture();
+    f.addShopping("");
+    f.legacy("A");
+    const connect = () => f.service().connect("topic", "first.example");
+    const {flowId} = await connect();
+    const ask = (id: string) => f.service().tool("topic", "frontvia_ask",
+      {action:"ask", flowId, query:id === "first" ? "Show mugs" : "Which is cheapest?"}, id);
+    if (via === "lost retry") {
+      f.loseReceipt();
+      await assert.rejects(ask("first"), {code:"PAP_REQUEST_UNCERTAIN"});
+    } else await ask("first");
+    const turn = via === "lost retry" ? "first" : "next";
+    f.generations[0]++;
+    f.legacyConnection(1);
+    const {request} = f.sdk;
+    f.sdk.request = async (input, signal) => {
+      const route = (input as {operationRef:string}).operationRef;
+      // Rediscover immediately after the store reply or after the SDK has
+      // selected the list route but before it has read the connection.
+      const change = () => {
+        f.generations[0]++;
+        f.legacy("B");
+        f.legacyConnection(7);
+      };
+      if (duringList && route === "commerce.connections.list" && f.generations[0] === 2) change();
+      const result = await request(input, signal);
+      if (!duringList && route === "commerce.capabilities.get" && f.generations[0] === 2) change();
+      return result;
+    };
+    await assert.rejects(via === "reconnect" ? connect() : ask(turn), {code:"STORE_BINDING_MISMATCH"});
+    assert.equal(f.history.length, 1);
+    f.generations[0]++;
+    f.legacy("A");
+    f.legacyConnection(1);
+    assert.equal((await connect()).flowId, flowId);
+    await ask(turn);
+    if (via === "lost retry") {
+      assert.equal(f.history[1]?.idempotencyKey, f.history[0]?.idempotencyKey);
+      assert.deepEqual(f.history[1]?.body, f.history[0]?.body);
+    } else assert.deepEqual(f.history[1]?.body.conversation, {id:"server-1"});
+    assert.equal(f.history[1]?.expectedAskDiscoveryGeneration, f.generations[0]);
+  });
+}
+
 for (const scenario of ["follow-up", "lost retry", "legacy list", "same store", "other company",
   "unstable", "cancel status", "cancel catalog", "cancel context"] as const) {
   test("Ask verifies the current discovery before sending: " + scenario, async t => {

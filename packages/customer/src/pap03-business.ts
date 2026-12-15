@@ -155,7 +155,10 @@ export class Pap03Business implements PapPort {
         if(current.operationRef!==expected.expectedOperationRef) fail('UCP_ASK_ROUTE_CHANGED');
         if(current.sessionKey!==expected.expectedSessionKey) fail('UCP_ASK_SESSION_CHANGED');
       } else {
-        await this.refresh(false, readSignal);
+        // A completed metadata response can reveal a changed store even if
+        // cancellation raced PAP's final checks. Return it for conflict tracking
+        // without starting another status or operations read.
+        if (!readSignal?.aborted) await this.refresh(false, readSignal);
         this.current(ref);
       }
       return result;
