@@ -773,3 +773,59 @@ for (const catalog of [false, true]) for (const lost of [false, true]) test(
     if (lost) assert.deepEqual(f.history[1],f.history[0]);
     else assert.deepEqual(f.history[1]?.body.conversation,{id:"server-1"});
   });
+
+for (const catalog of [false, true]) for (const lost of [false, true]) {
+  test('Ask before discovery cannot skip the first known generation, catalog='+catalog+' lost='+lost, async () => {
+    const f = fixture(true, catalog);
+    const site = 'first.example';
+    const {flowId} = await f.service().connect('initial', site);
+    const ask = (callId:string) => f.service().tool('initial', 'frontvia_ask',
+      {action:'ask',flowId,query:'Material?'}, callId);
+    if (lost) {
+      f.loseReceipt();
+      await assert.rejects(ask('first'), {code:'PAP_REQUEST_UNCERTAIN'});
+    } else await ask('first');
+    f.legacy('physical');
+    f.legacyConnection(1);
+    await f.service().connect('A', site);
+    f.legacyConnection(2);
+    await f.service().connect('B', site);
+    const turn = lost ? 'first' : 'second';
+    await assert.rejects(f.service().connect('initial',site), {code:'STORE_BINDING_MISMATCH'});
+    await assert.rejects(ask(turn), {code:'STORE_BINDING_MISMATCH'});
+    f.legacy('');
+    f.legacyConnection(0);
+    await assert.rejects(ask(turn), {code:'STORE_BINDING_MISMATCH'});
+    assert.equal(f.history.length,1);
+    f.legacy('physical');
+    f.legacyConnection(1);
+    await ask(turn);
+    if (lost) assert.deepEqual(f.history[1],f.history[0]);
+    else assert.deepEqual(f.history[1]?.body.conversation,{id:'server-1'});
+  });
+
+  test('Ask keeps the shared generation while only connections.list is withdrawn, catalog='+catalog+' lost='+lost, async () => {
+    const f = fixture(true, catalog);
+    const site = 'first.example';
+    f.legacy('physical');
+    f.legacyConnection(1);
+    await f.service().connect('A', site);
+    f.legacyConnection(0);
+    const {flowId} = await f.service().connect('B', site);
+    const ask = (callId:string) => f.service().tool('B', 'frontvia_ask',
+      {action:'ask',flowId,query:'Material?'}, callId);
+    if (lost) {
+      f.loseReceipt();
+      await assert.rejects(ask('first'), {code:'PAP_REQUEST_UNCERTAIN'});
+    } else await ask('first');
+    await ask(lost ? 'first' : 'second');
+    if (lost) assert.deepEqual(f.history[1],f.history[0]);
+    else assert.deepEqual(f.history[1]?.body.conversation,{id:'server-1'});
+    assert.equal(f.saved.get(`flow:${flowId}`).connection,null);
+    f.legacyConnection(2);
+    await f.service().connect('C',site);
+    f.legacyConnection(0);
+    await assert.rejects(ask('third'), {code:'STORE_BINDING_MISMATCH'});
+    assert.equal(f.history.length,2);
+  });
+}

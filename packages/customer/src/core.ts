@@ -379,13 +379,12 @@ export class CustomerService {
       this.vault.set(this.conflictKey(f), true);
     return fail(code);
   }
+  private listsConnections(cap: Flow["capabilities"]) {
+    return cap.methods?.some((m: any) =>
+      m.method === "commerce.connections.list" && m.availability === "supported");
+  }
   private async selectedConnection(f: Flow, signal?: AbortSignal) {
-    const cap = f.capabilities;
-    const connections = cap.methods?.some(
-      (m: any) =>
-        m.method === "commerce.connections.list" &&
-        m.availability === "supported",
-    )
+    const connections = this.listsConnections(f.capabilities)
       ? await this.read(f, "connections.list", {}, signal)
       : [];
     const entries = Array.isArray(connections)
@@ -425,7 +424,7 @@ export class CustomerService {
   // connectionRef already scopes a PAP company to its public identity. A live
   // observation in one chat must invalidate incompatible continuations in all.
   private knownStore(f: Flow) {
-    return this.vault.get<{storeId: string; firstStoreId: string; connection?: string}>("ask-store:" + digest(f.connectionRef));
+    return this.vault.get<{storeId: string; firstStoreId: string; firstConnection?: string; connection?: string}>("ask-store:" + digest(f.connectionRef));
   }
   private recordStore(f: Flow, cap: any, connection = cap.ucp_connection) {
     if (this.temporaryBinding(cap)) return;
@@ -433,8 +432,14 @@ export class CustomerService {
     if (!known && !f.ask && !cap.methods.some((m:any) => m.method === ASK_METHOD)) return;
     const current = connection ? digest(connection) : undefined;
     if (known?.storeId === cap.store_id && (!current || current === known?.connection)) return;
+    // Chats that predate discovery may adopt only the first observed store
+    // and generation, even if another chat discovers several before they resume.
+    const firstStoreId = known?.firstStoreId ?? cap.store_id;
+    const firstConnection = known?.firstConnection ??
+      (known?.storeId === firstStoreId ? known?.connection : undefined) ??
+      (cap.store_id === firstStoreId ? current : undefined);
     this.vault.set("ask-store:" + digest(f.connectionRef), {
-      storeId:cap.store_id, firstStoreId:known?.firstStoreId ?? cap.store_id, connection:current,
+      storeId:cap.store_id, firstStoreId, firstConnection, connection:current,
     });
   }
   private async liveCapabilities(f: Flow, signal?: AbortSignal) {
@@ -457,8 +462,10 @@ export class CustomerService {
     // Legacy discovery reads the store and the selected generation separately.
     // Compare the generation only after both reads, so a restored binding can recover.
     const known = this.checkStoreIdentity(f);
-    if (known?.connection && ((f.ask?.connectionDigest && f.ask.connectionDigest !== known.connection) ||
-        (f.connection && digest(f.connection) !== known.connection)))
+    const expected = f.ask?.connectionDigest ??
+      (f.ask?.last && known?.storeId === known?.firstStoreId ? known?.firstConnection : undefined);
+    if ((expected && expected !== known?.connection) ||
+        (known?.connection && f.connection && digest(f.connection) !== known.connection))
       fail("STORE_BINDING_MISMATCH");
     return known;
   }
@@ -957,8 +964,11 @@ export class CustomerService {
     if (live) this.recordStore(f, cap, live);
     if (f.connection && (!live || canonical(f.connection) !== canonical(live))) this.rejectBinding(f);
     // Ask may learn a generation, but only shopping can bind a cart or checkout.
-    if (f.ask?.connectionDigest && !live) this.rejectBinding(f);
-    this.checkKnownStore(f);
+    // A withdrawn list leaves an Ask-only pin intact. An advertised list
+    // with no selectable connection cannot confirm that pin. Shopping always
+    // requires its own live binding above.
+    const known = this.checkKnownStore(f);
+    if (!live && known?.connection && this.listsConnections(cap)) this.rejectBinding(f);
     if (upgrade) {
       f.storeId = cap.store_id;
       f.capabilities = cap;
