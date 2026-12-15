@@ -783,8 +783,12 @@ test('a persisted legacy Complete is observed without rewriting or replaying its
  assert.equal(f.calls.filter(call=>call.operationRef==='complete_checkout').length,1);
 });
 
-test('Store Context preserves read-only Complete recovery on a legacy synthetic store',async()=>{
- const f=fixture(false,true),c=await cartFlow(f);
+for (const priorAsk of [false, true]) test('Store Context preserves read-only Complete recovery on a legacy synthetic store, prior Ask='+priorAsk,async()=>{
+ const f=fixture(false,true);
+ if (priorAsk) advertiseAsk(f);
+ const c=await cartFlow(f);
+ if (priorAsk) assert.equal((await c.service.tool('chat','frontvia_ask',
+   {action:'ask',flowId:c.flowId,query:'Material?'},'ask')).answer,'Ceramic');
  await c.service.tool('chat','frontvia_checkout',{action:'prepare',flowId:c.flowId},'draft');
  await c.service.prepareUcpPurchase('chat',c.flowId,'prepare');
  f.dropComplete();
@@ -797,7 +801,11 @@ test('Store Context preserves read-only Complete recovery on a legacy synthetic 
  c.vault.set(`flow:${c.flowId}`,saved);
  f.changeGeneration();
  const restarted=new CustomerService({dataDir:'unused',sites:[]},new Pap03Business(f.sdk),c.vault);
- assert.equal((await restarted.connect('chat','shop.example')).flowId,c.flowId);
+ if (priorAsk) {
+   await restarted.pap.refresh?.(true);
+   await assert.rejects(restarted.tool('chat','frontvia_ask',
+     {action:'ask',flowId:c.flowId,query:'Price?'},'follow'),{code:'STORE_BINDING_MISMATCH'});
+ } else assert.equal((await restarted.connect('chat','shop.example')).flowId,c.flowId);
  const start=f.calls.length;
  await restarted.recoverFromOwner('chat',c.flowId,true);
  assert.equal(c.flow().pending,pending);

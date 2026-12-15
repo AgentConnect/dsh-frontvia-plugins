@@ -3,13 +3,18 @@ export interface BusinessSite {
   id:string;label:string;domain:string;issuer:string;resource:string;
   description?:{methods:string[];profile?:string};service?:{store_id?:string};
 }
+export interface PapRequestOptions {
+  maxResponseBytes?: number;
+  /** A successful metadata read whose final PAP check failed can only disprove a binding. */
+  onInterruptedMetadata?: (data: unknown) => void;
+}
 export interface PapPort {
   readonly apiVersion:number;
   sites():BusinessSite[];
   status(ref?:string):any[];
   connect(domain:string):Promise<{connectionRef:string}>;
   identity(ref:string):{issuer:string;resource:string;signedIn:boolean;clientId?:string;userId?:string};
-  request(ref:string,method:string,params:unknown,signal?:AbortSignal,options?:{maxResponseBytes:number}):Promise<any>;
+  request(ref:string,method:string,params:unknown,signal?:AbortSignal,options?:PapRequestOptions):Promise<any>;
   canAccess?(ref:string):boolean;
   /** Chat ownership is independent of whether a particular remote session is connected. */
   isCurrentIdentity?(ref:string):boolean;

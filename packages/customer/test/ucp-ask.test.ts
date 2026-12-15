@@ -1524,3 +1524,142 @@ for (const catalog of [false, true]) for (const lost of [false, true]) test(
     await assert.rejects(ask('new',current.flowId,'three'),{code:'STORE_BINDING_MISMATCH'});
     assert.equal(f.history.length,3);
   });
+
+async function interruptAfterMetadata(f: ReturnType<typeof discoveryFixture>, route: string,
+    interruption: "cancel" | "status" | "operations", ask: Awaited<ReturnType<typeof dshAsk>>) {
+  const {request, status, operations} = f.sdk;
+  const cancel = new AbortController();
+  let received = false;
+  f.sdk.request = async (input, signal) => {
+    const result = await request(input, signal);
+    if ((input as {operationRef:string}).operationRef === route) {
+      assert(result.ok);
+      received = true;
+      if (interruption === "cancel") cancel.abort();
+      if (interruption === "operations") f.generations[0]++;
+    }
+    return result;
+  };
+  const unavailable = {ok:false, error:{code:"provider_unavailable"}} as const;
+  f.sdk.status = async () => received && interruption === "status" ? unavailable : status();
+  f.sdk.operations = async () => received && interruption === "operations" ? unavailable : operations();
+  const turn = ["price", "Price of the second mug?"] as const;
+  if (interruption === "cancel") await assert.rejects(ask(...turn, cancel.signal), /tool call aborted/);
+  else assert.equal((await ask(...turn)).error?.code, "PAP_PROVIDER_UNAVAILABLE");
+  assert(received);
+  assert.equal(f.history.length, 1);
+  Object.assign(f.sdk, {request, status, operations});
+  return turn;
+}
+
+for (const interrupted of ["cancel", "status", "operations"] as const) {
+  test("a returning store keeps its own interrupted connection conflict: " + interrupted, async t => {
+    const f = discoveryFixture();
+    const dir = mkdtempSync(join(tmpdir(), "customer-ask-"));
+    const db = join(dir, "profile.db"), key = randomBytes(32).toString("base64url");
+    let vault = new Vault(db, key);
+    t.after(() => { vault.close(); rmSync(dir, {recursive:true, force:true}); });
+    f.addShopping("");
+    f.legacy("B");
+    const connect = (chat:string) => f.service(vault).connect(chat, "first.example");
+    const {flowId} = await connect("topic");
+    // B first advertises the list during Ask. No shopping connection is bound.
+    f.generations[0]++;
+    f.legacyConnection(1);
+    const ask = await dshAsk(t, f.service(vault), flowId);
+    assert((await ask("show", "Show mugs")).answer);
+    f.generations[0]++;
+    f.legacy("A");
+    f.legacyConnection(7);
+    await connect("other");
+    f.generations[0]++;
+    f.legacy("B");
+    f.legacyConnection(2);
+    const turn = await interruptAfterMetadata(f, "commerce.connections.list", interrupted, ask);
+    vault.close();
+    vault = new Vault(db, key);
+    f.generations[0]++;
+    f.legacyConnection(0);
+    const resumed = await dshAsk(t, f.service(vault), flowId);
+    assert.equal((await resumed(...turn)).error?.code, "STORE_BINDING_MISMATCH");
+    await assert.rejects(connect("topic"), {code:"STORE_BINDING_MISMATCH"});
+    f.legacy("");
+    f.generations[0]++;
+    assert.equal((await resumed("new", "And the first?")).error?.code, "STORE_BINDING_MISMATCH");
+    assert.equal(f.history.length, 1);
+    f.generations[0]++;
+    f.legacy("B");
+    f.legacyConnection(1);
+    assert.equal((await connect("topic")).flowId, flowId);
+    assert((await resumed(...turn)).answer);
+    assert.deepEqual(f.history[1].body.conversation, {id:"server-1"});
+  });
+}
+
+for (const check of ["status", "operations"] as const) for (const changed of [true, false]) {
+  test("an interrupted PAP postcheck retains only conflicting Store Context: " + check + " changed=" + changed, async t => {
+    const f = discoveryFixture();
+    const {flowId} = await f.service().connect("topic","first.example");
+    const ask = await dshAsk(t, f.service(), flowId);
+    assert((await ask("show", "Show mugs")).answer);
+    f.generations[0]++;
+    if (changed) f.addShopping("replacement");
+    const turn = await interruptAfterMetadata(f, "context:shop-1", check, ask);
+    f.generations[0]++;
+    f.addShopping("");
+    const resumed = await dshAsk(t, f.service(), flowId);
+    if (changed) {
+      assert.equal((await resumed(...turn)).error?.code, "STORE_BINDING_MISMATCH");
+      await assert.rejects(f.service().connect("topic","first.example"), {code:"STORE_BINDING_MISMATCH"});
+      assert.equal(f.history.length, 1);
+      f.addShopping("original");
+      f.generations[0]++;
+    }
+    assert((await resumed(...turn)).answer);
+    assert.deepEqual(f.history[1].body.conversation, {id:"server-1"});
+  });
+}
+
+for (const via of ["card", "tool"] as const) {
+  test("shopping cannot bind a different generation after Ask adopts Store Context: " + via, async t => {
+    const f = discoveryFixture();
+    f.addShopping("");
+    const {flowId} = await f.service().connect("topic","first.example");
+    f.addShopping("original");
+    f.generations[0]++;
+    const service = f.service();
+    const ask = await dshAsk(t, service, flowId);
+    assert((await ask("show", "Show mugs")).answer);
+    assert.equal(service.flow("topic",flowId).connection, null);
+    const {request} = f.sdk;
+    let generation = 2, searches = 0;
+    f.sdk.request = async (input, signal) => {
+      const route = (input as {operationRef:string}).operationRef;
+      if (route === "search:shop-1") {
+        searches++;
+        return {ok:true, value:{status:200, body:{ucp:{version, status:"success"}, products:[]}}};
+      }
+      const result = await request(input, signal);
+      if (route === "context:shop-1" && result.ok)
+        (result.value as {body:{connection:{generation:number}}}).body.connection.generation = generation;
+      return result;
+    };
+    f.generations[0]++;
+    await service.pap.refresh?.(true);
+    const browse = () => via === "card"
+      ? service.shopping("topic", flowId, {intent:{action:"browse"}, actionId:randomUUID()})
+      : service.tool("topic","frontvia_products",{action:"browse",flowId},randomUUID());
+    await assert.rejects(browse(), {code:"STORE_BINDING_MISMATCH"});
+    assert.equal(service.flow("topic",flowId).connection, null);
+    assert.equal(searches, 0);
+    await assert.rejects(f.service().connect("topic","first.example"), {code:"STORE_BINDING_MISMATCH"});
+    // Restore the original binding without changing the PAP catalog or waiting for cache expiry.
+    generation = 1;
+    await browse();
+    assert.equal(searches, 1);
+    assert.equal(service.flow("topic",flowId).connection.generation, 1);
+    const resumed = await dshAsk(t, f.service(), flowId);
+    assert((await resumed("price", "Price of the second mug?")).answer);
+    assert.deepEqual(f.history[1].body.conversation, {id:"server-1"});
+  });
+}

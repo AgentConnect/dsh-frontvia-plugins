@@ -2,7 +2,7 @@ import {measure} from "./action-progress.js";
 import {createHash} from 'node:crypto';
 import type {PapOperationsClient} from '@awiki/dsh-pap/product-api';
 import {Pap03Transport,PapRequestError,storeProtocols,type StoreConnection} from './pap03-transport.js';
-import type {PapPort,BusinessSite} from './pap-port.js';
+import type {PapPort,BusinessSite,PapRequestOptions} from './pap-port.js';
 import {ASK_METHOD} from './ucp-ask.js';
 import {fail,PapError} from './state.js';
 
@@ -116,13 +116,13 @@ export class Pap03Business implements PapPort {
     this.current(ref);
     return binding;
   }
-  async request(ref:string,method:string,params:unknown,signal?:AbortSignal){
+  async request(ref:string,method:string,params:unknown,signal?:AbortSignal,options?:PapRequestOptions){
     let askDispatched = false;
     const send = (target:StoreConnection) => this.transport.request(target,method,params as Record<string,unknown>,
       signal, () => { askDispatched = true; });
     try {
-      const readSignal = method === ASK_METHOD || method === 'commerce.capabilities.get' ||
-        method === 'commerce.connections.list' ? signal : undefined;
+      const metadata = method === 'commerce.capabilities.get' || method === 'commerce.connections.list';
+      const readSignal = method === ASK_METHOD || metadata ? signal : undefined;
       await this.refreshCatalog(false, readSignal);
       const {store}=this.current(ref);
       if (method === ASK_METHOD &&
@@ -158,8 +158,17 @@ export class Pap03Business implements PapPort {
         // A completed metadata response can reveal a changed store even if
         // cancellation raced PAP's final checks. Return it for conflict tracking
         // without starting another status or operations read.
-        if (!readSignal?.aborted) await this.refresh(false, readSignal);
-        this.current(ref);
+        try {
+          if (!readSignal?.aborted) await this.refresh(false, readSignal);
+          this.current(ref);
+        } catch (error) {
+          // Never deliver this response as an authorized read. The original
+          // owner may still need to invalidate a previously verified binding.
+          const reply = result as {error?:unknown;result?:{data?:unknown}};
+          if (metadata && reply?.error == null && reply?.result?.data != null)
+            options?.onInterruptedMetadata?.(reply.result.data);
+          throw error;
+        }
       }
       return result;
     } catch(error){

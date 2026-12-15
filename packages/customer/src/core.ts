@@ -8,7 +8,7 @@ import {
   fail,
   canonical,
 } from "./state.js";
-import type {PapPort} from "./pap-port.js";
+import type {PapPort, PapRequestOptions} from "./pap-port.js";
 import { PapRequestError } from "./pap03-transport.js";
 export type {PapPort} from "./pap-port.js";
 import { ReadCache, SharedReads } from "./read-cache.js";
@@ -144,6 +144,22 @@ function supportsCustomerFlow(methods?: string[]) {
 
 function onlyAskAdvertised(methods?: string[]) {
   return methods?.includes(ASK_METHOD) && !methods.includes("commerce.capabilities.get");
+}
+
+function validCapabilities(cap: any) {
+  return Array.isArray(cap?.methods) && typeof cap.store_id === "string" &&
+    /^[A-Za-z0-9_.:-]{1,128}$/.test(cap.store_id);
+}
+
+// An absent selection is legal. Malformed selections cannot establish or
+// disprove a connection, including when the final PAP check was interrupted.
+function connectionFrom(connections: any) {
+  const entries = Array.isArray(connections) ? connections : connections?.items ?? connections?.connections ?? [];
+  if (!Array.isArray(entries)) return null;
+  const selected = entries.find((v: any) => v?.current === true) ?? (entries.length === 1 ? entries[0] : undefined);
+  if (!selected) return undefined;
+  if (typeof selected.connection_id !== "string" || !Number.isSafeInteger(selected.generation)) return null;
+  return {connection_id: selected.connection_id, generation: selected.generation};
 }
 
 function askOnly(f: Flow) {
@@ -302,6 +318,16 @@ export class CustomerService {
       return { siteId: f.siteId, storeId: f.storeId };
     return fail("SITE_NOT_APPROVED");
   }
+  private readOptions(f: Flow, method: string): PapRequestOptions | undefined {
+    if (method === "capabilities.get") return {onInterruptedMetadata: cap => {
+      if (validCapabilities(cap)) this.interruptedBinding(f, cap);
+    }};
+    if (method === "connections.list") return {onInterruptedMetadata: connections => {
+      const live = connectionFrom(connections);
+      if (live) this.interruptedBinding(f, f.capabilities, live);
+    }};
+    if (/^(products|variants|carts|quotes|orders)\./.test(method)) return {maxResponseBytes: 8 * 1024 * 1024};
+  }
   private async read(
     f: Flow,
     method: string,
@@ -318,9 +344,7 @@ export class CustomerService {
           `commerce.${method}`,
           params,
           signal,
-          /^(products|variants|carts|quotes|orders)\./.test(method)
-            ? { maxResponseBytes: 8 * 1024 * 1024 }
-            : undefined,
+          this.readOptions(f, method),
         );
         if (r.error)
           fail(
@@ -394,22 +418,10 @@ export class CustomerService {
       m.method === "commerce.connections.list" && m.availability === "supported");
   }
   private async selectedConnection(f: Flow, signal?: AbortSignal) {
-    const connections = this.listsConnections(f.capabilities)
-      ? await this.read(f, "connections.list", {}, signal)
-      : [];
-    const entries = Array.isArray(connections)
-      ? connections
-      : (connections.items ?? connections.connections ?? []);
-    const selected =
-      entries.find((v: any) => v.current === true) ??
-      (entries.length === 1 ? entries[0] : undefined);
-    if (
-      selected &&
-      (typeof selected.connection_id !== "string" ||
-        !Number.isSafeInteger(selected.generation))
-    )
-      fail("CONNECTION_SELECTION_REQUIRED");
-    return selected ? { connection_id: selected.connection_id, generation: selected.generation } : undefined;
+    if (!this.listsConnections(f.capabilities)) return;
+    const selected = connectionFrom(await this.read(f, "connections.list", {}, signal));
+    if (selected === null) fail("CONNECTION_SELECTION_REQUIRED");
+    return selected;
   }
   private temporaryBinding(cap: any) {
     return !cap.ucp_connection && !cap.legacyCompanyRef && cap.store_id === cap.ucpSyntheticStoreId &&
@@ -439,6 +451,9 @@ export class CustomerService {
   private firstConnectionKey(f: Flow, storeId: string) {
     return "ask-first-connection:" + digest([f.connectionRef, storeId]);
   }
+  private latestConnectionKey(f: Flow, storeId: string) {
+    return "ask-latest-connection:" + digest([f.connectionRef, storeId]);
+  }
   // A cancelled or superseded read can disprove the last known binding, but it
   // cannot establish a new one. Keep the rejection across chats and restarts
   // until a complete observation of this store resolves the uncertainty.
@@ -448,11 +463,17 @@ export class CustomerService {
   private interruptedBinding(f: Flow, cap: any, live = cap.ucp_connection) {
     if (this.temporaryBinding(cap)) return;
     const known = this.knownStore(f);
-    if (known && (known.storeId !== cap.store_id ||
-        (known.connection && live && known.connection !== digest(live)))) {
-      this.capabilitiesCache.clear();
+    if (!known) return;
+    // A returning store can contradict its own last verified generation
+    // while also contradicting the store most recently seen in another chat.
+    const changedStore = known.storeId !== cap.store_id;
+    const previous = changedStore ? this.vault.get<string>(this.latestConnectionKey(f, cap.store_id)) : known.connection;
+    const changedConnection = live && previous && previous !== digest(live);
+    if (!changedStore && !changedConnection) return;
+    this.capabilitiesCache.clear();
+    if (changedStore)
       this.vault.set(this.recheckKey(f, known.storeId), known.connection ? "connection" : "store");
-    }
+    if (changedConnection) this.vault.set(this.recheckKey(f, cap.store_id), "connection");
   }
   private recordStore(f: Flow, cap: any, connection = cap.ucp_connection) {
     if (this.temporaryBinding(cap)) return;
@@ -475,12 +496,11 @@ export class CustomerService {
     if (known?.storeId === cap.store_id && (!current || current === known?.connection)) return resolveRecheck();
     // A store change can arrive before connections.list. Keep the last
     // verified generation per store, independently of the first-turn pin.
-    const latestKey = (id:string) => "ask-latest-connection:" + digest([f.connectionRef, id]);
     if (known?.connection) {
       rememberFirst(known.storeId, known.connection);
-      if (known.storeId !== cap.store_id) this.vault.set(latestKey(known.storeId), known.connection);
+      if (known.storeId !== cap.store_id) this.vault.set(this.latestConnectionKey(f, known.storeId), known.connection);
     }
-    const latest = current ?? this.vault.get<string>(latestKey(cap.store_id));
+    const latest = current ?? this.vault.get<string>(this.latestConnectionKey(f, cap.store_id));
     rememberFirst(cap.store_id, latest);
     const firstConnection = known?.firstConnection ??
       (known?.storeId === firstStoreId ? known?.connection : undefined) ??
@@ -492,8 +512,7 @@ export class CustomerService {
   }
   private async readCapabilities(f: Flow, signal?: AbortSignal) {
     const cap = await this.read(f, "capabilities.get", {}, signal);
-    if (!Array.isArray(cap?.methods) || typeof cap.store_id !== "string" ||
-        !/^[A-Za-z0-9_.:-]{1,128}$/.test(cap.store_id)) fail("STORE_BINDING_MISMATCH");
+    if (!validCapabilities(cap)) fail("STORE_BINDING_MISMATCH");
     return cap;
   }
   private checkStoreIdentity(f: Flow, candidate?: string) {
@@ -505,7 +524,7 @@ export class CustomerService {
       fail("STORE_BINDING_MISMATCH");
     return known;
   }
-  private checkKnownStore(f: Flow) {
+  private checkKnownStore(f: Flow, shoppingConnection = f.connection) {
     // Legacy discovery reads the store and the selected generation separately.
     // Compare the generation only after both reads, so a restored binding can recover.
     const known = this.checkStoreIdentity(f);
@@ -514,12 +533,15 @@ export class CustomerService {
       (f.ask?.last && known ? (known.storeId === known.firstStoreId
         ? known.firstConnection : this.vault.get<string>(this.firstConnectionKey(f, known.storeId))) : undefined);
     if ((expected && expected !== known?.connection) ||
-        (known?.connection && f.connection && digest(f.connection) !== known.connection))
+        (known?.connection && shoppingConnection && digest(shoppingConnection) !== known.connection))
       fail("STORE_BINDING_MISMATCH");
     return known;
   }
   private async currentCapabilities(f: Flow, fresh = false, bindStore = false) {
     if (fresh) this.catalogCache.clear();
+    // A first shopping connection is a durable binding even on a card browse.
+    // Ask may already have learned a different generation without owning a cart.
+    const firstShoppingBinding = !!f.ask && !f.connection;
     const key = this.pap.capabilityCacheKey?.(f.connectionRef);
     const cap = await this.capabilitiesCache.get(
       key ? `${f.siteId}:${key}` : undefined,
@@ -527,10 +549,13 @@ export class CustomerService {
         const discovery = this.pap.askDiscoveryGeneration?.(f.connectionRef);
         const cap = await this.readCapabilities(f);
         if (discovery === this.pap.askDiscoveryGeneration?.(f.connectionRef)) this.recordStore(f, cap);
-        else this.interruptedBinding(f, cap);
+        else {
+          this.interruptedBinding(f, cap);
+          if (firstShoppingBinding) fail("STORE_BINDING_MISMATCH");
+        }
         return cap;
       },
-      fresh,
+      fresh || firstShoppingBinding,
     );
     const configured = this.config.sites.find(site => site.siteId === f.siteId)?.storeId ??
       this.pap.sites().find(site => site.id === f.siteId)?.service?.store_id;
@@ -587,6 +612,9 @@ export class CustomerService {
         this.rejectBinding(f, "CONNECTION_GENERATION_CHANGED");
       if (!f.connection && !upgradeSyntheticStore && (f.cart || f.checkout || f.pending || f.intent?.token))
         fail("STORE_BINDING_MISMATCH");
+      // Read-only recovery above retains the original resources and never
+      // installs a connection. Check the candidate only where it can be saved.
+      if (firstShoppingBinding) this.checkKnownStore(f, cap.ucp_connection);
       f.connection = cap.ucp_connection;
     } else if (f.capabilities?.ucp_connection) {
       fail("UCP_STORE_CONTEXT_UNAVAILABLE");
