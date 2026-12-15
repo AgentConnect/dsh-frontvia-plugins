@@ -320,11 +320,11 @@ async function dshAsk(t: TestContext, service: CustomerService, flowId: string, 
   }, {maxInlineTokens});
   registry.register(tools(service).find(tool =>
     tool.name === "frontvia_ask")! as Parameters<typeof registry.register>[0]);
-  return async (id: string, query: string) => {
+  return async (id: string, query: string, signal = t.signal) => {
     type Batch = Parameters<typeof registry.execute>[0];
     const call = {type: "tool-call", id, name: "frontvia_ask",
       arguments: JSON.stringify({action: "ask", flowId, query})} as Batch["calls"][number];
-    const {results} = await registry.execute({calls: [call], signal: t.signal,
+    const {results} = await registry.execute({calls: [call], signal,
       agent: {id: "topic", session: {header: {id: "topic"}}} as Batch["agent"]});
     const result = results[0].result;
     assert(!result.isError, JSON.stringify(result.content));
@@ -424,6 +424,68 @@ for (const outcome of ["not_sent", "lost then not_sent", "received", "rebound"] 
     const resumed = await dshAsk(t, f.service(), flowId);
     assert((await resumed("price", "How much is the second one?")).answer);
     assert.deepEqual(f.history.at(-1)!.body.conversation, outcome === "not_sent" ? {id:"server-1"} : undefined);
+  });
+}
+
+for (const outcome of ["cancelled before send", "cancelled after send", "cancelled on reply",
+  "preflight failure", "delivery failure", "rebound", "unsent retry"] as const) {
+  test("DSH dispatch boundary preserves only a delivered list: " + outcome, async t => {
+    const f = fixture(), service = f.service();
+    const {flowId} = await service.connect("topic", "first.example");
+    const ask = await dshAsk(t, service, flowId);
+    assert((await ask("show", "Show mugs")).answer);
+    const cancel = new AbortController();
+    const send = f.sdk.request, operations = f.sdk.operations, status = f.sdk.status;
+    const binding = service.pap.askBinding!.bind(service.pap);
+    let preflight = false, sent = false, afterCancel = 0;
+    service.pap.askBinding = async (...args) => {
+      const result = await binding(...args);
+      preflight = true;
+      return result;
+    };
+    f.sdk.status = async () => {
+      if (cancel.signal.aborted) afterCancel++;
+      return status();
+    };
+    f.sdk.operations = async () => {
+      if (cancel.signal.aborted) afterCancel++;
+      if ((preflight && outcome === "preflight failure") || (sent && outcome === "delivery failure"))
+        return {ok: false, error: {code: "provider_unavailable"}};
+      return operations();
+    };
+    f.sdk.request = async (input, signal) => {
+      if (outcome === "delivery failure" || outcome === "cancelled after send" || outcome === "cancelled on reply") {
+        const result = await send(input, signal);
+        sent = true;
+        if (outcome === "cancelled on reply") {
+          cancel.abort();
+          return result;
+        }
+        if (outcome === "delivery failure") return result;
+      }
+      cancel.abort();
+      assert(signal?.aborted);
+      return {ok: false, error: {code: "request_uncertain", phase: "identity", businessRequest: sent ? "unknown" : "not_sent"}};
+    };
+    const sort = ["sort", "Sort by price"] as const;
+    if (outcome.endsWith("failure")) assert.equal((await ask(...sort)).error.code, "PAP_PROVIDER_UNAVAILABLE");
+    else await assert.rejects(ask(...sort, cancel.signal), /tool call aborted/);
+    assert.equal(afterCancel, 0);
+    assert.equal(f.history.length, sent ? 2 : 1);
+    f.sdk.request = send;
+    f.sdk.operations = operations;
+    f.sdk.status = status;
+    if (outcome === "rebound") f.switchBinding();
+    const resumed = await dshAsk(t, f.service(), flowId);
+    if (outcome === "unsent retry") {
+      const key = service.flow("topic", flowId).ask!.last!.idempotencyKey;
+      assert((await resumed(...sort)).answer);
+      assert.equal(f.history[1].idempotencyKey, key);
+      assert.deepEqual(f.history[1].body.conversation, {id: "server-1"});
+    }
+    assert((await resumed("price", "How much is the second one?")).answer);
+    assert.deepEqual(f.history.at(-1)!.body.conversation, sent || outcome === "rebound" ? undefined :
+      {id: outcome === "unsent retry" ? "server-2" : "server-1"});
   });
 }
 

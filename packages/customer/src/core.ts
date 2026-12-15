@@ -1072,9 +1072,14 @@ export class CustomerService {
       if (previous && previous.operationRef === last.operationRef && previous.sessionKey === last.sessionKey &&
           error instanceof PapRequestError && error.detail?.businessRequest === "not_sent") {
         try {
-          const binding = await this.pap.askBinding(f.connectionRef, signal);
+          // A cancelled call must not start new I/O. A failed local catalog
+          // read may still be unavailable. The next question always verifies
+          // the store, route, session and expiry before using this delivery.
+          const binding = signal?.aborted || error.askPreflight
+            ? undefined : await this.pap.askBinding(f.connectionRef, signal);
           this.checkKnownStore(f);
-          if (binding.operationRef === last.operationRef && binding.sessionKey === last.sessionKey) publish(previous);
+          if (!binding || (binding.operationRef === last.operationRef && binding.sessionKey === last.sessionKey))
+            publish(previous);
         } catch { /* Keep the original PAP error and leave the continuation disabled. */ }
       }
       throw error;

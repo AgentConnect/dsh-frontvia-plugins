@@ -95,6 +95,7 @@ export class Pap03Business implements PapPort {
   async askBinding(ref:string,signal?:AbortSignal){
     signal?.throwIfAborted();
     await this.refresh();
+    signal?.throwIfAborted();
     const {store}=this.current(ref);
     const binding=await this.transport.askBinding(store);
     this.current(ref);
@@ -102,9 +103,13 @@ export class Pap03Business implements PapPort {
     return binding;
   }
   async request(ref:string,method:string,params:unknown,signal?:AbortSignal){
-    await this.refresh();const {store}=this.current(ref);
-    const send = (target:StoreConnection) => this.transport.request(target,method,params as Record<string,unknown>,signal);
+    let askDispatched = false;
+    const send = (target:StoreConnection) => this.transport.request(target,method,params as Record<string,unknown>,
+      signal, () => { askDispatched = true; });
     try {
+      if (method === ASK_METHOD) signal?.throwIfAborted();
+      await this.refresh();
+      const {store}=this.current(ref);
       let result: unknown;
       try {
         result = await send(store);
@@ -125,21 +130,25 @@ export class Pap03Business implements PapPort {
           throw error;
         }
       }
-      await this.refresh();
-      this.current(ref);
       if(method===ASK_METHOD) {
-        const current = await this.transport.askBinding(this.current(ref).store);
+        const current = await this.askBinding(ref, signal);
         const expected = params as {expectedOperationRef:string;expectedSessionKey:string};
         if(current.operationRef!==expected.expectedOperationRef) fail('UCP_ASK_ROUTE_CHANGED');
         if(current.sessionKey!==expected.expectedSessionKey) fail('UCP_ASK_SESSION_CHANGED');
+      } else {
+        await this.refresh();
         this.current(ref);
       }
       return result;
     } catch(error){
-      if(error instanceof PapRequestError){
-        if(error.detail?.code==='permission_denied'||error.detail?.code==='disconnected')this.epoch='';
-        // Preserve admission/response uncertainty for original-operation recovery.
-        throw error;
+      if(error instanceof PapRequestError && (error.detail?.code==='permission_denied'||error.detail?.code==='disconnected')) this.epoch='';
+      // Both preflight and delivery read the PAP catalog. Only a failure
+      // before calling the Ask SDK can prove that nothing was dispatched.
+      if (method === ASK_METHOD && !askDispatched) {
+        if (error instanceof PapRequestError && error.detail)
+          throw new PapRequestError({...error.detail,phase:'prepare',businessRequest:'not_sent'}, true);
+        if (!(error instanceof PapError))
+          throw new PapRequestError({code:'request_not_sent',phase:'prepare',businessRequest:'not_sent'}, true);
       }
       throw error;
     }

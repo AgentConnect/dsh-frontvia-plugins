@@ -5,7 +5,7 @@ import {PapError} from './state.js';
 import {ASK_METHOD,askOperations,requestAsk,type AskInput} from './ucp-ask.js';
 
 export class PapRequestError extends PapError {
-  constructor(readonly detail: Extract<ProductResult,{ok:false}>['error'] & {papOperationId?:string}) {
+  constructor(readonly detail: Extract<ProductResult,{ok:false}>['error'] & {papOperationId?:string}, readonly askPreflight = false) {
     super('PAP_'+detail.code.replace(/[^A-Za-z0-9_]/g,'_').toUpperCase());
   }
 }
@@ -100,7 +100,8 @@ export class Pap03Transport {
     const route = askRoute(askOperations(store.ucpCapabilities,await this.operations(store.companyRef)));
     return {operationRef:route.operationRef, sessionKey:route.askBinding};
   }
-  async request(target:string|StoreConnection,method:string,params:Record<string,unknown>,signal?:AbortSignal):Promise<unknown> {
+  async request(target:string|StoreConnection,method:string,params:Record<string,unknown>,signal?:AbortSignal,
+    onAskDispatch?: () => void):Promise<unknown> {
     signal?.throwIfAborted();
     const store=typeof target==='string' ? this.stores.get(target)??await this.connect(target) : target;
     const aftersales=Object.hasOwn(aftersalesMethods,method)?aftersalesMethods[method as keyof typeof aftersalesMethods]:undefined;
@@ -139,6 +140,7 @@ export class Pap03Transport {
       // PAP checks the local precondition against its own dispatch snapshot.
       return requestAsk(route,params as AskInput,request=>{
         const pinned = {...request, expectedAskBinding:route.askBinding};
+        onAskDispatch?.();
         return this.send(pinned,signal,true);
       });
     }
