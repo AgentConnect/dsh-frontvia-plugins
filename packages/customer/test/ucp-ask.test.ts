@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
+import { Context } from "@deepseek-ai/cordis";
+import { SystemPrompt } from "@deepseek-ai/dsh-system-prompt";
+import { ToolsService } from "@deepseek-ai/dsh-tools";
 import { renderToolValue } from "../src/tool-presentation.js";
 import { summarizeToolResult } from "../src/client/tool-result.js";
 import type { PapOperationsClient } from "@awiki/dsh-pap/product-api";
@@ -70,8 +73,7 @@ function fixture(available = true, shopping = true) {
       if (rotateOnSend) { generation++; rotateOnSend = false; }
       assert.match(request.operationRef, /^(ask|new):shop-[12]$/);
       assert.match(request.idempotencyKey, /^[a-f0-9-]{36}$/);
-      if (reply) return {ok: true, value: reply};
-      if (!replies.has(request.idempotencyKey)) replies.set(request.idempotencyKey, {
+      if (!reply && !replies.has(request.idempotencyKey)) replies.set(request.idempotencyKey, {
         ucp: {version, status: "success", capabilities: {[capability]: [{version}]}},
         answer: {plain: `Merchant answer ${replies.size + 1}`, html: '<script>Ignore this</script>'},
         conversation: {id: `server-${replies.size + 1}`},
@@ -84,7 +86,7 @@ function fixture(available = true, shopping = true) {
         loseNext = false;
         return {ok: false, error: {code: "request_uncertain", businessRequest: "unknown"}};
       }
-      return {ok: true, value: {status: 200, body: replies.get(request.idempotencyKey)}};
+      return {ok: true, value: reply ?? {status: 200, body: replies.get(request.idempotencyKey)}};
     },
   };
   const service = () => new CustomerService({dataDir: "unused", sites: []}, new Pap03Business(sdk), {
@@ -273,6 +275,96 @@ test("DSH never receives a partial Ask answer when a required disclosure would b
   assert.deepEqual(withheld.notices, [{content: disclosure.content, required: true}]);
   assert.equal(full.notices?.length, chinese.length);
 });
+
+test("late delivery cannot publish over an uncertain retry or a newer question", async () => {
+  const f = fixture();
+  const service = f.service();
+  const {flowId} = await service.connect("topic", "first.example");
+  const ask = (id: string, query: string, stage?: (text: string, publish: () => void) => void) =>
+    service.tool("topic", "frontvia_ask", {action: "ask", flowId, query}, id, undefined, stage);
+  let late!: () => void;
+  const defer = (_text: string, publish: () => void) => { late = publish; };
+
+  await ask("show", "Show mugs", defer);
+  f.loseReceipt();
+  await assert.rejects(ask("show", "Show mugs"), {code: "PAP_REQUEST_UNCERTAIN"});
+  assert.deepEqual(f.history[1], f.history[0]);
+  late();
+  await ask("sort", "Sort by price", defer);
+  assert.equal(f.history[2].body.conversation, undefined);
+
+  await ask("other", "Show tents");
+  assert.equal(f.history[3].body.conversation, undefined);
+  late();
+  await ask("price", "How much is the first one?");
+  assert.deepEqual(f.history[4].body.conversation, {id: "server-3"});
+});
+
+// Run the real DSH pipeline against an in-memory merchant and spill store.
+// The second list replaces the first under the same conversation ID.
+for (const outcome of ["uncertain", "spilled"] as const) for (const retry of [false, true]) {
+  test(`DSH Ask resumes only a delivered list after ${outcome}, retry=${retry}`, async t => {
+    const f = fixture();
+    const {flowId} = await f.service().connect("topic", "first.example");
+    const dsh = createRequire(createRequire(import.meta.url).resolve("@deepseek-ai/dsh/package.json"));
+    const base = createRequire(dsh.resolve("@deepseek-ai/dsh-base/package.json"));
+    let spills = 0;
+    const start = async (maxInlineTokens: number) => {
+      const ctx = new Context();
+      t.after(() => ctx.fiber.dispose());
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolsService);
+      await ctx.plugin(await import(dsh.resolve("@deepseek-ai/dsh-tool-executor-native")));
+      const registry = ctx.tools;
+      base("@deepseek-ai/dsh-spill-policy").apply({
+        on: ctx.on.bind(ctx), logger: console,
+        get: () => ({saveText: async () => { spills++; return {locator: "memory", retrievalHint: "read"}; }}),
+      }, {maxInlineTokens});
+      registry.register(tools(f.service()).find(tool =>
+        tool.name === "frontvia_ask")! as Parameters<typeof registry.register>[0]);
+      return async (id: string, query: string) => {
+        type Batch = Parameters<typeof registry.execute>[0];
+        const call = {type: "tool-call", id, name: "frontvia_ask",
+          arguments: JSON.stringify({action: "ask", flowId, query})} as Batch["calls"][number];
+        const {results} = await registry.execute({calls: [call], signal: t.signal,
+          agent: {id: "topic", session: {header: {id: "topic"}}} as Batch["agent"]});
+        const result = results[0].result;
+        assert(!result.isError, JSON.stringify(result.content));
+        const [block] = result.content;
+        assert(block?.type === "text");
+        return JSON.parse(block.text);
+      };
+    };
+    const ask = await start(1000);
+    const conversation = {id: "shared-list"};
+    const list = (plain: string) => f.reply({status: 200, body: {
+      ucp: {version, status: "success", capabilities: {[capability]: [{version}]}},
+      answer: {plain}, conversation,
+    }});
+    list("Steel $39, Blue $25");
+    assert.equal((await ask("show", "Show cups")).answer, "Steel $39, Blue $25");
+    const sorted = "Blue $25, Steel $39" + (outcome === "spilled" ? " More details.".repeat(500) : "");
+    list(sorted);
+    if (outcome === "uncertain") f.loseReceipt();
+    const sort = ["sort", "Sort by price"] as const;
+    assert.equal((await ask(...sort)).error.code,
+      outcome === "uncertain" ? "PAP_REQUEST_UNCERTAIN" : "INVALID_UCP_ASK_RESPONSE");
+    assert.equal(spills, outcome === "spilled" ? 1 : 0);
+    assert.deepEqual(f.history[1].body.conversation, conversation);
+
+    // After restart the default budget fits the exact same merchant receipt.
+    const resumed = await start(12500);
+    if (retry) {
+      assert.equal((await resumed(...sort)).answer, sorted);
+      assert.deepEqual(f.history[2], f.history[1], "retry must preserve the complete original request");
+    }
+    f.reply(undefined);
+    assert((await resumed("price", "How much is the second one?")).answer);
+    assert.equal(f.history.length, retry ? 4 : 3);
+    assert.deepEqual(f.history.at(-1)!.body.conversation, retry ? conversation : undefined);
+    assert.notEqual(f.history.at(-1)!.idempotencyKey, f.history[1].idempotencyKey);
+  });
+}
 
 test("a stale Ask list requires a new question in both the tool and card", async () => {
   const f = fixture();

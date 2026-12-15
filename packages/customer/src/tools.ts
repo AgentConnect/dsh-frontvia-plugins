@@ -163,6 +163,8 @@ const descriptions: Record<string, string> = {
     "查询本人订单。取消已付款订单、退款、退货、撤回售后或查询售后进度时，先用本人订单 ID 调用 aftersales，打开原订单的售后卡片。申请和撤回由买家在卡片操作并在 PAP 宿主确认。recover 核对原购物操作，禁止新建订单替代未知结果。",
 };
 export function tools(service: CustomerService) {
+  // DSH gives each execution a unique token, including same-call retries.
+  const deliveries = new WeakMap<symbol, { text: string; publish: () => void }>();
   return Object.entries(schemas)
     .map(([name, schema]) => {
       const definition = defineTool({
@@ -197,10 +199,19 @@ export function tools(service: CustomerService) {
         },
         // A custom host budget may shorten a result after render. Never pass
         // the model a fragment that omits qualifications from the merchant.
-        finalizeContent: name === "frontvia_ask" ? (_exec, result) => {
+        finalizeContent: name === "frontvia_ask" ? (exec, result) => {
+          const delivery = deliveries.get(exec.token);
+          deliveries.delete(exec.token);
           if (result.isError) return;
           const [block] = result.content;
-          if (result.content.length === 1 && block?.type === "text" && block.text === renderToolValue(result.value)) return;
+          if (result.content.length === 1 && block?.type === "text" &&
+              block.text === (delivery?.text ?? renderToolValue(result.value))) {
+            if (delivery && !exec.signal.aborted) {
+              try { delivery.publish(); }
+              catch { /* The answer is intact. Leave follow-up context disabled. */ }
+            }
+            return;
+          }
           return [{type: "text", text: JSON.stringify({
             error: {code: "INVALID_UCP_ASK_RESPONSE"},
             nextStep: "无法完整展示商家答复，请联系店铺核实。不要推测商家答复。",
@@ -218,6 +229,9 @@ export function tools(service: CustomerService) {
                   schema.parse(args),
                   String(exec.callId),
                   exec.signal,
+                  name === "frontvia_ask" && typeof exec.token === "symbol"
+                    ? (text, publish) => deliveries.set(exec.token, {text, publish})
+                    : undefined,
                 ),
               ),
             );

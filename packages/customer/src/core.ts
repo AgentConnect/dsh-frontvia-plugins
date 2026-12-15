@@ -4,7 +4,6 @@ import { viewScopes, type ViewScope } from "./view-scope.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   Vault,
-  PapError,
   Serial,
   fail,
   canonical,
@@ -94,6 +93,7 @@ type Intent = {
   key: string;
   token?: string;
 };
+type StageAsk = (text: string, publish: () => void) => void;
 export type Flow = {
   id: string;
   sessionId: string;
@@ -114,7 +114,7 @@ export type Flow = {
     storeId?: string;
     connectionDigest?: string;
     conversation?: AskConversation & { sessionKey: string };
-    last?: { callId: string; operationRef: string; sessionKey: string; idempotencyKey: string; conversation?: AskConversation; issuedAt: number };
+    last?: { callId: string; operationRef: string; sessionKey: string; idempotencyKey: string; conversation?: AskConversation; issuedAt: number; deliveryId?: string };
   };
   order?: any;
   orders?: any;
@@ -916,6 +916,7 @@ export class CustomerService {
     args: any,
     callId: string,
     signal?: AbortSignal,
+    stageAsk?: StageAsk,
   ) {
     this.views.clear();
     await this.pap.refresh?.(name === "frontvia_ask" || name === "frontvia_connection");
@@ -964,7 +965,7 @@ export class CustomerService {
       const saved = this.vault.get<Flow>(`flow:${flowId}`);
       if (!saved || saved.sessionId !== sessionId) fail("FLOW_NOT_OWNED");
       return this.serial.run(`store:${saved.siteId}`, () => this.serial.run(flowId, () =>
-        this.ask(sessionId, flowId, args.query, args.product_ids, callId, signal),
+        this.ask(sessionId, flowId, args.query, args.product_ids, callId, signal, stageAsk),
       ));
     }
     return this.serial.run(flowId, () =>
@@ -1003,7 +1004,7 @@ export class CustomerService {
     if (this.vault.get<boolean>(key)) this.vault.set(key, false);
     return ask;
   }
-  private async ask(sessionId: string, flowId: string, query: string, ids: string[] | undefined, callId: string, signal?: AbortSignal) {
+  private async ask(sessionId: string, flowId: string, query: string, ids: string[] | undefined, callId: string, signal?: AbortSignal, stageAsk?: StageAsk) {
     signal?.throwIfAborted();
     const f = this.flow(sessionId, flowId);
     this.policy(f);
@@ -1035,37 +1036,45 @@ export class CustomerService {
         ...(previous?.operationRef === operationRef && previous.sessionKey === sessionKey && (!previous.expires_at || Date.parse(previous.expires_at) > Date.now())
           ? { conversation: previous } : {}),
       };
-      this.save(f);
     }
     // Revalidate the original turn, including the original continuation, on every delivery.
     if (!Number.isSafeInteger(last.issuedAt) || Date.now() - last.issuedAt >= 86400000 || Date.now() < last.issuedAt)
       fail("UCP_ASK_EXPIRED");
     this.checkKnownStore(f);
-    try {
-      const reply: AskResponse = await this.pap.request(f.connectionRef, ASK_METHOD, {
-        query, ids, expectedOperationRef: last.operationRef, expectedSessionKey: last.sessionKey,
-        idempotencyKey: last.idempotencyKey, conversation: last.conversation,
-      }, signal);
-      signal?.throwIfAborted();
-      this.checkKnownStore(f);
-      const result = { flowId, source: "merchant", untrusted: true, answer: reply.answer, links: reply.links,
-        ...(reply.messages?.length ? { messages: reply.messages } : {}) };
-      // DSH defaults to 12,500 tokens (four UTF-16 units per token plus framing).
-      // Keep the entire rendered block inline so a disclosure cannot be cut out.
-      if (renderToolValue(result).length > 48_000) fail("INVALID_UCP_ASK_RESPONSE");
-      state.conversation = reply.conversation && { ...reply.conversation, sessionKey: last.sessionKey };
-      this.save(f);
-      return result;
-    } catch (error) {
-      // Keep the original request for same-call recovery. A new question must
-      // not refer to a list the buyer did not see or that has since changed.
-      if (state.conversation && error instanceof PapError &&
-          ["UCP_ASK_CONVERSATION_CHANGED", "INVALID_UCP_ASK_RESPONSE"].includes(error.code)) {
-        delete state.conversation;
+    // The merchant can replace a list under the same ID even when its reply
+    // never arrives. Only this call can reuse the original request until the
+    // new list is delivered. Persist that boundary before dispatching Ask.
+    delete state.conversation;
+    const deliveryId = randomUUID();
+    last.deliveryId = deliveryId;
+    this.save(f);
+    const reply: AskResponse = await this.pap.request(f.connectionRef, ASK_METHOD, {
+      query, ids, expectedOperationRef: last.operationRef, expectedSessionKey: last.sessionKey,
+      idempotencyKey: last.idempotencyKey, conversation: last.conversation,
+    }, signal);
+    signal?.throwIfAborted();
+    this.checkKnownStore(f);
+    const result = { flowId, source: "merchant", untrusted: true, answer: reply.answer, links: reply.links,
+      ...(reply.messages?.length ? { messages: reply.messages } : {}) };
+    const text = renderToolValue(result);
+    if (text.length > 48_000) fail("INVALID_UCP_ASK_RESPONSE");
+    if (reply.conversation) {
+      const conversation = { ...reply.conversation, sessionKey: last.sessionKey };
+      if (stageAsk) {
+        stageAsk(text, () => {
+          // Finalization runs after the flow lease. Never restore a stale
+          // snapshot or publish over a later attempt, even for the same call.
+          const current = this.vault.get<Flow>(`flow:${flowId}`);
+          if (current?.sessionId !== sessionId || current.ask?.last?.deliveryId !== deliveryId) return;
+          current.ask.conversation = conversation;
+          this.save(current);
+        });
+      } else {
+        state.conversation = conversation;
         this.save(f);
       }
-      throw error;
     }
+    return result;
   }
   // Caller holds the flow lease, including all steps of a manual UI action.
   private async shoppingTool(
