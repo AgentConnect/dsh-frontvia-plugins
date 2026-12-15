@@ -91,13 +91,13 @@ export class Pap03Transport {
     this.stores.set(domain,store);return {...store,methods:[...store.methods]};
   }
   restore(store:StoreConnection){this.stores.set(store.domain,{...store,methods:[...store.methods]});}
-  private async operations(company:string):Promise<Operation[]> {
-    const operations=value(await this.pap.operations());
+  private async operations(company:string, catalog?:unknown[]):Promise<Operation[]> {
+    const operations=catalog ?? value(await this.pap.operations());
     if(!Array.isArray(operations))throw new Error('INVALID_PAP_OPERATIONS');
     return operations.filter((o):o is Operation=>!!o&&typeof o==='object'&&o.companyRef===company&&typeof o.operationRef==='string'&&typeof o.method==='string');
   }
-  async askBinding(store:StoreConnection) {
-    const route = askRoute(askOperations(store.ucpCapabilities,await this.operations(store.companyRef)));
+  async askBinding(store:StoreConnection, catalog?:unknown[]) {
+    const route = askRoute(askOperations(store.ucpCapabilities,await this.operations(store.companyRef, catalog)));
     return {operationRef:route.operationRef, sessionKey:route.askBinding};
   }
   async request(target:string|StoreConnection,method:string,params:Record<string,unknown>,signal?:AbortSignal,

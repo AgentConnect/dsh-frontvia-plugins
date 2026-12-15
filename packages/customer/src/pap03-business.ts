@@ -18,6 +18,9 @@ export class Pap03Business implements PapPort {
   constructor(private readonly pap:PapOperationsClient){this.transport=new Pap03Transport(pap);}
   // PAP permissions can change without a new discovery generation.
   async refresh(reloadOperations = false){
+    await this.refreshCatalog(reloadOperations);
+  }
+  private async refreshCatalog(reloadOperations: boolean, signal?:AbortSignal){
     this.readinessError=undefined;
     const result=await this.pap.status();
     if(!result.ok){this.epoch='';this.publicState={state:result.error.code};this.readinessError=new PapRequestError(result.error);return;}
@@ -26,6 +29,8 @@ export class Pap03Business implements PapPort {
     this.epoch=state?.state==='ready'&&state.identity?createHash('sha256').update(JSON.stringify(state.identity)).digest('hex'):'';
     const generation=JSON.stringify((state?.companies??[]).map((c:any)=>[c.companyRef,c.discoveryGeneration]));
     if(this.epoch&&(reloadOperations||previous!==this.epoch||generation!==this.catalogGeneration||!this.connections.size)){
+      // Defer a changed catalog to the next refresh if status was cancelled.
+      if(signal?.aborted){this.catalogGeneration='';return;}
       const catalog=await this.pap.operations();
       if(!catalog.ok){this.epoch='';this.publicState={state:catalog.error.code};this.readinessError=new PapRequestError(catalog.error);return;}
       const operations=Array.isArray(catalog.value)?catalog.value:[];
@@ -40,6 +45,7 @@ export class Pap03Business implements PapPort {
         const ref=createHash('sha256').update(JSON.stringify([store.companyRef,this.epoch])).digest('hex');
         this.connections.set(ref,{store,identity:this.epoch});
       }
+      return operations;
     }
   }
   async prepareDomain(domain:string,reuse=false){
@@ -94,12 +100,13 @@ export class Pap03Business implements PapPort {
   }
   async askBinding(ref:string,signal?:AbortSignal){
     signal?.throwIfAborted();
-    await this.refresh();
-    signal?.throwIfAborted();
+    const catalog=await this.refreshCatalog(false, signal);
     const {store}=this.current(ref);
-    const binding=await this.transport.askBinding(store);
+    // A completed read can reveal a replacement even if cancellation raced it.
+    // Reuse that snapshot and avoid starting new I/O after cancellation.
+    if(!catalog) signal?.throwIfAborted();
+    const binding=await this.transport.askBinding(store, catalog);
     this.current(ref);
-    signal?.throwIfAborted();
     return binding;
   }
   async request(ref:string,method:string,params:unknown,signal?:AbortSignal){
@@ -108,7 +115,7 @@ export class Pap03Business implements PapPort {
       signal, () => { askDispatched = true; });
     try {
       if (method === ASK_METHOD) signal?.throwIfAborted();
-      await this.refresh();
+      await this.refreshCatalog(false, method === ASK_METHOD ? signal : undefined);
       const {store}=this.current(ref);
       let result: unknown;
       try {
@@ -132,6 +139,7 @@ export class Pap03Business implements PapPort {
       }
       if(method===ASK_METHOD) {
         const current = await this.askBinding(ref, signal);
+        signal?.throwIfAborted();
         const expected = params as {expectedOperationRef:string;expectedSessionKey:string};
         if(current.operationRef!==expected.expectedOperationRef) fail('UCP_ASK_ROUTE_CHANGED');
         if(current.sessionKey!==expected.expectedSessionKey) fail('UCP_ASK_SESSION_CHANGED');

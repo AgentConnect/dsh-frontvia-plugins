@@ -1035,6 +1035,7 @@ export class CustomerService {
       // A displaced turn cannot safely be replayed against the current conversation.
       if (prior) fail("UCP_ASK_CALL_SUPERSEDED");
       const {operationRef, sessionKey} = await this.pap.askBinding(f.connectionRef, signal);
+      signal?.throwIfAborted();
       (f.invocations ??= {})[invocationKey] = fingerprint;
       last = state.last = {
         callId, operationRef, sessionKey, idempotencyKey: randomUUID(), issuedAt: Date.now(),
@@ -1072,11 +1073,16 @@ export class CustomerService {
       if (previous && previous.operationRef === last.operationRef && previous.sessionKey === last.sessionKey &&
           error instanceof PapRequestError && error.detail?.businessRequest === "not_sent") {
         try {
-          // A cancelled call must not start new I/O. A failed local catalog
-          // read may still be unavailable. The next question always verifies
-          // the store, route, session and expiry before using this delivery.
+          // A cancelled or temporarily unavailable recheck can defer validation
+          // to the next question. A known change or denial still blocks reuse.
           const binding = signal?.aborted || error.askPreflight
-            ? undefined : await this.pap.askBinding(f.connectionRef, signal);
+            ? undefined : await this.pap.askBinding(f.connectionRef, signal).catch((cause: unknown) => {
+              if (signal?.aborted && cause === signal.reason) return;
+              if (cause instanceof PapRequestError && ["provider_unavailable", "protocol_policy_unavailable",
+                "credential_unavailable", "rate_limited", "request_not_sent", "request_uncertain"].includes(cause.detail?.code))
+                return;
+              throw cause;
+            });
           this.checkKnownStore(f);
           if (!binding || (binding.operationRef === last.operationRef && binding.sessionKey === last.sessionKey))
             publish(previous);

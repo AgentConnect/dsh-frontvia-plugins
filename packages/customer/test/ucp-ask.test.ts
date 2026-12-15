@@ -489,6 +489,69 @@ for (const outcome of ["cancelled before send", "cancelled after send", "cancell
   });
 }
 
+for (const outcome of ["cancel status", "cancel operations", "status outage", "operations outage",
+  "rebound on cancel", "rediscovered on cancel", "permission denied", "changed after outage", "retry after outage", "lost then outage"] as const) {
+  test("DSH rechecks a confirmed unsent Ask: " + outcome, async t => {
+    const f = fixture(), service = f.service();
+    const {flowId} = await service.connect("topic", "first.example");
+    const ask = await dshAsk(t, service, flowId);
+    assert((await ask("show", "Show mugs")).answer);
+    const sort = ["sort", "Sort by price"] as const;
+    if (outcome === "lost then outage") {
+      f.loseReceipt();
+      assert.equal((await ask(...sort)).error.code, "PAP_REQUEST_UNCERTAIN");
+    }
+
+    const cancel = new AbortController();
+    const {request, status, operations} = f.sdk;
+    const rebound = outcome === "rebound on cancel" || outcome === "rediscovered on cancel";
+    let readsAfterCancel = 0;
+    f.sdk.request = async () => {
+      // Only the post-refusal read is interrupted. The dispatch preconditions passed.
+      f.sdk.status = async () => {
+        if (outcome === "cancel status" || outcome === "rediscovered on cancel") {
+          const result = structuredClone(await status());
+          // Even a discovery change must not start another read after cancellation.
+          if (result.ok) (result.value as {companies: {discoveryGeneration?: number}[]}).companies[0].discoveryGeneration = 2;
+          if (outcome === "cancel status") cancel.abort();
+          return result;
+        }
+        if (outcome === "status outage") return {ok: false, error: {code: "provider_unavailable"}};
+        return status();
+      };
+      f.sdk.operations = async () => {
+        if (cancel.signal.aborted) readsAfterCancel++;
+        if (rebound) f.switchBinding();
+        if (outcome === "cancel operations" || rebound) {
+          cancel.abort();
+          return operations();
+        }
+        return {ok: false, error: {code: outcome === "permission denied" ? "permission_denied" : "provider_unavailable"}};
+      };
+      return {ok: false, error: {code: "rate_limited", phase: "prepare", businessRequest: "not_sent"}};
+    };
+    if (outcome.includes("cancel")) await assert.rejects(ask(...sort, cancel.signal), /tool call aborted/);
+    else assert.equal((await ask(...sort)).error.code, "PAP_RATE_LIMITED");
+    assert.equal(readsAfterCancel, 0);
+    assert.equal(f.history.length, outcome === "lost then outage" ? 2 : 1);
+    Object.assign(f.sdk, {request, status, operations});
+
+    if (rebound) f.restoreBinding();
+    if (outcome === "changed after outage") f.switchBinding();
+    const resumed = await dshAsk(t, f.service(), flowId);
+    if (outcome === "retry after outage") {
+      const original = service.flow("topic", flowId).ask!.last!;
+      assert((await resumed(...sort)).answer);
+      assert.equal(f.history[1].idempotencyKey, original.idempotencyKey);
+      assert.deepEqual(f.history[1].body.conversation, {id: "server-1"});
+    }
+    assert((await resumed("price", "How much is the second one?")).answer);
+    const disabled = rebound || ["permission denied", "changed after outage", "lost then outage"].includes(outcome);
+    assert.deepEqual(f.history.at(-1)!.body.conversation, disabled ? undefined :
+      {id: outcome === "retry after outage" ? "server-2" : "server-1"});
+  });
+}
+
 // The second list replaces the first under the same conversation ID.
 for (const outcome of ["uncertain", "spilled"] as const) for (const retry of [false, true]) {
   test(`DSH Ask resumes only a delivered list after ${outcome}, retry=${retry}`, async t => {
