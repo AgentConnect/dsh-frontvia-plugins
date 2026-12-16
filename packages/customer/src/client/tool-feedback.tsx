@@ -30,6 +30,11 @@ export function ToolFeedback({
           ))}
         </ul>
       )}
+      {summary.notices?.map((notice, index) => (
+        <p key={index} role={notice.required ? "alert" : "note"} style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>
+          {notice.required && "重要提示 · "}{notice.content}
+        </p>
+      ))}
       {summary.detail && <p className="fv-description">{summary.detail}</p>}
     </section>
   );

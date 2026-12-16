@@ -8,7 +8,7 @@ import {
   fail,
   canonical,
 } from "./state.js";
-import type {PapPort} from "./pap-port.js";
+import type {PapPort, PapRequestOptions} from "./pap-port.js";
 import { PapRequestError } from "./pap03-transport.js";
 export type {PapPort} from "./pap-port.js";
 import { ReadCache, SharedReads } from "./read-cache.js";
@@ -21,6 +21,8 @@ import { contactSchema, cartContactReady, manualCart, manualContactSchema } from
 import { ConsultationService, consultationSite } from "./consultation.js";
 import { CustomerAftersales } from "./aftersales.js";
 import type { AftersalesChange } from "./aftersales-contract.js";
+import { ASK_METHOD, type AskConversation, type AskResponse } from "./ucp-ask.js";
+import { renderToolValue } from "./tool-presentation.js";
 export type CustomerConfig = {
   dataDir: string;
   sites: {
@@ -52,7 +54,9 @@ type Command = {
   params: any;
   status: "pending" | "done" | "discarded";
   waitEnded?: boolean;
+  // An older profile only tracked Prepare. No recorded proof means unknown.
   prepareDispatch?: "not_sent" | "unknown";
+  dispatch?: "not_sent" | "unknown";
   reopen?: { cartId: string; key: string };
   cartRejection?: CartRejection;
   checkoutRejection?: "UCP_ETAG_MISMATCH";
@@ -91,6 +95,9 @@ type Intent = {
   key: string;
   token?: string;
 };
+type StageAsk = (text: string, publish: () => void) => void;
+type AskContinuation = AskConversation & { sessionKey: string };
+type AskDelivery = { deliveryId: string; conversation: AskContinuation };
 export type Flow = {
   id: string;
   sessionId: string;
@@ -106,6 +113,13 @@ export type Flow = {
   quote?: any;
   checkout?: any;
   ucpPurchase?: UcpPurchase;
+  ask?: {
+    // When shopping is withdrawn, retain the last known owner of this chat.
+    storeId?: string;
+    connectionDigest?: string;
+    conversation?: AskContinuation; // Previously stored inline. Read once on upgrade.
+    last?: { callId: string; operationRef: string; sessionKey: string; idempotencyKey: string; conversation?: AskConversation; issuedAt: number; deliveryId?: string };
+  };
   order?: any;
   orders?: any;
   viewedOrder?: any;
@@ -126,6 +140,39 @@ export type Flow = {
     amount: any;
   };
 };
+function supportsCustomerFlow(methods?: string[]) {
+  return methods?.includes("commerce.capabilities.get") || methods?.includes(ASK_METHOD);
+}
+
+function onlyAskAdvertised(methods?: string[]) {
+  return methods?.includes(ASK_METHOD) && !methods.includes("commerce.capabilities.get");
+}
+
+function validCapabilities(cap: any) {
+  return Array.isArray(cap?.methods) && typeof cap.store_id === "string" &&
+    /^[A-Za-z0-9_.:-]{1,128}$/.test(cap.store_id);
+}
+
+// An absent selection is legal. Malformed selections cannot establish or
+// disprove a connection, including when the final PAP check was interrupted.
+function connectionFrom(connections: any) {
+  const entries = Array.isArray(connections) ? connections : connections?.items ?? connections?.connections ?? [];
+  if (!Array.isArray(entries)) return null;
+  const selected = entries.find((v: any) => v?.current === true) ?? (entries.length === 1 ? entries[0] : undefined);
+  if (!selected) return undefined;
+  if (typeof selected.connection_id !== "string" || !Number.isSafeInteger(selected.generation)) return null;
+  return {connection_id: selected.connection_id, generation: selected.generation};
+}
+
+function askOnly(f: Flow) {
+  const cap = f.capabilities;
+  if (!cap || f.storeId !== cap.store_id || f.connection || cap.ucp || cap.ucp_connection) return false;
+  if (cap.ucpAskOnly === true) return cap.ucpSyntheticStoreId === f.storeId;
+  // Older Common-only flows saved exactly this synthetic projection.
+  return Object.keys(cap).length === 2 && cap.methods?.length === 2 &&
+    cap.methods[0]?.method === "commerce.capabilities.get" && cap.methods[1]?.method === ASK_METHOD;
+}
+
 function pricing(f: Flow) {
   if (f.capabilities?.ucp) return f.capabilities.default_context ?? {};
   const c = f.capabilities?.default_context;
@@ -178,6 +225,7 @@ const privateKeys = new Set([
   "session_id",
   "note",
   "extensions",
+  "legacyCompanyRef",
 ]);
 export function modelData(value: any): any {
   if (Array.isArray(value)) return value.slice(0, 20).map(modelData);
@@ -185,12 +233,18 @@ export function modelData(value: any): any {
     return Object.fromEntries(
       Object.entries(value)
         .filter(([k]) => !privateKeys.has(k))
-        .map(([k, v]) => [
-          k,
-          k === "next_cursor" && typeof v === "string" && v.length <= 4096
-            ? v
-            : modelData(v),
-        ]),
+        .map(([k, v]) => {
+          if (k === "next_cursor" && typeof v === "string" && v.length <= 4096)
+            return [k, v];
+          const visible = modelData(v);
+          // Shopping can fill the preview. Preserve the negotiated Ask entry
+          // in both site descriptions (strings) and capabilities (records).
+          if (k === "methods" && Array.isArray(v) && v.length > visible.length) {
+            const ask = v.findIndex(entry => entry === ASK_METHOD || entry?.method === ASK_METHOD);
+            if (ask >= visible.length) visible.push(modelData(v[ask]));
+          }
+          return [k, visible];
+        }),
     );
   return typeof value === "string" ? value.slice(0, 2000) : value;
 }
@@ -234,6 +288,9 @@ export class CustomerService {
     return f;
   }
   list(sessionId?: string) {
+    const chatSites = new Set(this.pap.sites()
+      .filter(site => onlyAskAdvertised(site.description?.methods))
+      .map(site => site.id));
     return this.vault
       .keys("flow:")
       .map((k) => this.vault.get<Flow>(k)!)
@@ -243,6 +300,8 @@ export class CustomerService {
         flowId: f.id,
         sessionId: f.sessionId,
         siteId: f.siteId,
+        ...(askOnly(f) || chatSites.has(f.siteId) || this.pap.catalogWithoutBinding?.(f.connectionRef, f.storeId)
+          ? { kind: "ask" } : {}),
         updatedAt: f.updatedAt,
         pending: !!f.pending,
       }))
@@ -255,11 +314,21 @@ export class CustomerService {
     if (configured) return configured;
     const site = this.pap.sites().find((s) => s.id === f.siteId);
     if (
-      site?.description?.methods.includes("commerce.capabilities.get") &&
+      site && supportsCustomerFlow(site.description?.methods) &&
       (site.service?.store_id ?? f.capabilities?.store_id) === f.storeId
     )
       return { siteId: f.siteId, storeId: f.storeId };
     return fail("SITE_NOT_APPROVED");
+  }
+  private readOptions(f: Flow, method: string): PapRequestOptions | undefined {
+    if (method === "capabilities.get") return {onInterruptedMetadata: cap => {
+      if (validCapabilities(cap)) this.interruptedBinding(f, cap);
+    }};
+    if (method === "connections.list") return {onInterruptedMetadata: connections => {
+      const live = connectionFrom(connections);
+      if (live) this.interruptedBinding(f, f.capabilities, live);
+    }};
+    if (/^(products|variants|carts|quotes|orders)\./.test(method)) return {maxResponseBytes: 8 * 1024 * 1024};
   }
   private async read(
     f: Flow,
@@ -277,9 +346,7 @@ export class CustomerService {
           `commerce.${method}`,
           params,
           signal,
-          /^(products|variants|carts|quotes|orders)\./.test(method)
-            ? { maxResponseBytes: 8 * 1024 * 1024 }
-            : undefined,
+          this.readOptions(f, method),
         );
         if (r.error)
           fail(
@@ -337,21 +404,188 @@ export class CustomerService {
     )
       fail("METHOD_UNAVAILABLE");
   }
+  // A missing shopping projection cannot undo a previously observed change
+  // of store or connection. Persist only the rejection, never a partial cart.
+  private conflictKey(f: Flow) {
+    return "ask-conflict:" + digest([f.connectionRef, f.storeId, f.connection]);
+  }
+  private rejectBinding(f: Flow, code = "STORE_BINDING_MISMATCH"): never {
+    this.capabilitiesCache.clear();
+    if (f.storeId && f.capabilities?.store_id === f.storeId)
+      this.vault.set(this.conflictKey(f), true);
+    return fail(code);
+  }
+  private listsConnections(cap: Flow["capabilities"]) {
+    return cap.methods?.some((m: any) =>
+      m.method === "commerce.connections.list" && m.availability === "supported");
+  }
+  private async selectedConnection(f: Flow, signal?: AbortSignal) {
+    if (!this.listsConnections(f.capabilities)) return;
+    const selected = connectionFrom(await this.read(f, "connections.list", {}, signal));
+    if (selected === null) fail("CONNECTION_SELECTION_REQUIRED");
+    return selected;
+  }
+  private temporaryBinding(cap: any) {
+    return !cap.ucp_connection && !cap.legacyCompanyRef && cap.store_id === cap.ucpSyntheticStoreId &&
+      (cap.ucpAskOnly === true || cap.ucp === true);
+  }
+  private canAdoptStore(f: Flow, cap: any) {
+    // A chat can adopt its own newly discovered store, never move commerce state.
+    const sameCompany = (cap.ucp_connection && f.storeId === cap.ucpSyntheticStoreId && !f.connection && cap.ucp === true) ||
+      (!cap.ucp_connection && cap.legacyCompanyRef === f.storeId &&
+        (!cap.ucp || cap.ucpSyntheticStoreId === f.storeId));
+    // Catalog search may arrive before the real store ID. Only the temporary
+    // company binding can be replaced, even if discovery happens in stages.
+    const catalogOnly = f.capabilities?.ucp === true && !f.connection && !f.capabilities.ucp_connection &&
+      !f.capabilities.legacyCompanyRef && f.capabilities.store_id === f.storeId &&
+      f.capabilities.ucpSyntheticStoreId === f.storeId;
+    return sameCompany && (askOnly(f) || catalogOnly) &&
+      !f.cart && !f.checkout && !f.ucpPurchase &&
+      !f.quote && !f.order && !f.orders && !f.viewedOrder && !f.operation && !f.pending && !f.intent &&
+      !f.delivery && !f.paymentQr && !Object.keys(f.commands).length;
+  }
+
+  // connectionRef already scopes a PAP company to its public identity. A live
+  // observation in one chat must invalidate incompatible continuations in all.
+  private knownStore(f: Flow) {
+    return this.vault.get<{storeId: string; firstStoreId: string; firstConnection?: string; connection?: string; revision?: number}>("ask-store:" + digest(f.connectionRef));
+  }
+  private storeRevision(f: Flow) {
+    return this.knownStore(f)?.revision ?? 0;
+  }
+  private firstConnectionKey(f: Flow, storeId: string) {
+    return "ask-first-connection:" + digest([f.connectionRef, storeId]);
+  }
+  private latestConnectionKey(f: Flow, storeId: string) {
+    return "ask-latest-connection:" + digest([f.connectionRef, storeId]);
+  }
+  // A cancelled or superseded read can disprove the last known binding, but it
+  // cannot establish a new one. Keep the rejection across chats and restarts
+  // until a complete observation of this store resolves the uncertainty.
+  private recheckKey(f: Flow, storeId: string) {
+    return "ask-recheck:" + digest([f.connectionRef, storeId]);
+  }
+  private interruptedBinding(f: Flow, cap: any, live = cap.ucp_connection) {
+    if (this.temporaryBinding(cap)) return;
+    const known = this.knownStore(f);
+    if (!known) return;
+    // A returning store can contradict its own last verified generation
+    // while also contradicting the store most recently seen in another chat.
+    const changedStore = known.storeId !== cap.store_id;
+    const previous = changedStore ? this.vault.get<string>(this.latestConnectionKey(f, cap.store_id)) : known.connection;
+    const changedConnection = live && previous && previous !== digest(live);
+    if (!changedStore && !changedConnection) return;
+    this.capabilitiesCache.clear();
+    if (changedStore)
+      this.vault.set(this.recheckKey(f, known.storeId), known.connection ? "connection" : "store");
+    if (changedConnection) this.vault.set(this.recheckKey(f, cap.store_id), "connection");
+    // A response already in flight cannot resolve this new uncertainty.
+    this.vault.set("ask-store:" + digest(f.connectionRef), {...known, revision:(known.revision ?? 0) + 1});
+  }
+  private recordStore(f: Flow, revision: number, cap: any, connection = cap.ucp_connection) {
+    if (this.temporaryBinding(cap)) return;
+    const known = this.knownStore(f);
+    if (!known && !f.ask && !cap.methods.some((m:any) => m.method === ASK_METHOD)) return;
+    const key = this.recheckKey(f, cap.store_id);
+    const recheck = this.vault.get<"store" | "connection" | false>(key);
+    const current = connection ? digest(connection) : undefined;
+    const same = known?.storeId === cap.store_id && (!current || current === known?.connection);
+    // PAP discovery can stay unchanged across store replacements. Compare
+    // against the shared observation from before the read, synchronously
+    // with publication. An identical concurrent result can be reused as-is.
+    if (revision !== (known?.revision ?? 0)) {
+      if (same && !recheck) return;
+      // Completion order cannot establish which conflicting read was newer.
+      // Keep the current pin but require an independent, complete recheck.
+      this.interruptedBinding(f, cap, connection);
+      fail("STORE_BINDING_MISMATCH");
+    }
+    const publish = (binding: NonNullable<typeof known>) => {
+      this.vault.set("ask-store:" + digest(f.connectionRef), {...binding, revision:revision + 1});
+      if (recheck && (connection || recheck === "store")) this.vault.set(key, false);
+    };
+    if (known && same) return publish(known);
+    const firstStoreId = known?.firstStoreId ?? cap.store_id;
+    // The original record holds the first store's pin. Later stores sharing
+    // the same PAP company each need their own, including after a restart.
+    const rememberFirst = (storeId: string, generation?: string) => {
+      if (!generation || storeId === firstStoreId) return;
+      const key = this.firstConnectionKey(f, storeId);
+      if (!this.vault.get<string>(key)) this.vault.set(key, generation);
+    };
+    // A store change can arrive before connections.list. Keep the last
+    // verified generation per store, independently of the first-turn pin.
+    if (known?.connection) {
+      rememberFirst(known.storeId, known.connection);
+      if (known.storeId !== cap.store_id) this.vault.set(this.latestConnectionKey(f, known.storeId), known.connection);
+    }
+    const latest = current ?? this.vault.get<string>(this.latestConnectionKey(f, cap.store_id));
+    rememberFirst(cap.store_id, latest);
+    const firstConnection = known?.firstConnection ??
+      (known?.storeId === firstStoreId ? known?.connection : undefined) ??
+      (cap.store_id === firstStoreId ? latest : undefined);
+    publish({storeId:cap.store_id, firstStoreId, firstConnection, connection:latest});
+  }
+  private async readCapabilities(f: Flow, signal?: AbortSignal) {
+    const cap = await this.read(f, "capabilities.get", {}, signal);
+    if (!validCapabilities(cap)) fail("STORE_BINDING_MISMATCH");
+    return cap;
+  }
+  private checkStoreIdentity(f: Flow, candidate?: string) {
+    const known = this.knownStore(f);
+    const temporary = askOnly(f) || (f.capabilities && this.temporaryBinding(f.capabilities));
+    // Chats started before the first real discovery can adopt that store only.
+    const expected = temporary ? f.ask?.storeId ?? (f.ask?.last ? known?.firstStoreId : undefined) : f.storeId;
+    if (known && ((candidate && known.storeId !== candidate) || (expected && known.storeId !== expected)))
+      fail("STORE_BINDING_MISMATCH");
+    return known;
+  }
+  private checkKnownStore(f: Flow, shoppingConnection = f.connection) {
+    // Legacy discovery reads the store and the selected generation separately.
+    // Compare the generation only after both reads, so a restored binding can recover.
+    const known = this.checkStoreIdentity(f);
+    if (known && this.vault.get(this.recheckKey(f, known.storeId))) fail("STORE_BINDING_MISMATCH");
+    const expected = f.ask?.connectionDigest ??
+      (f.ask?.last && known ? (known.storeId === known.firstStoreId
+        ? known.firstConnection : this.vault.get<string>(this.firstConnectionKey(f, known.storeId))) : undefined);
+    if ((expected && expected !== known?.connection) ||
+        (known?.connection && shoppingConnection && digest(shoppingConnection) !== known.connection))
+      fail("STORE_BINDING_MISMATCH");
+    return known;
+  }
   private async currentCapabilities(f: Flow, fresh = false, bindStore = false) {
     if (fresh) this.catalogCache.clear();
+    // A first shopping connection is a durable binding even on a card browse.
+    // Ask may already have learned a different generation without owning a cart.
+    const firstShoppingBinding = !!f.ask && !f.connection;
     const key = this.pap.capabilityCacheKey?.(f.connectionRef);
     const cap = await this.capabilitiesCache.get(
       key ? `${f.siteId}:${key}` : undefined,
-      () => this.read(f, "capabilities.get"),
-      fresh,
+      async () => {
+        const discovery = this.pap.askDiscoveryGeneration?.(f.connectionRef);
+        const revision = this.storeRevision(f);
+        const cap = await this.readCapabilities(f);
+        if (discovery === this.pap.askDiscoveryGeneration?.(f.connectionRef)) this.recordStore(f, revision, cap);
+        else {
+          this.interruptedBinding(f, cap);
+          if (firstShoppingBinding) fail("STORE_BINDING_MISMATCH");
+        }
+        return cap;
+      },
+      fresh || firstShoppingBinding,
     );
     const configured = this.config.sites.find(site => site.siteId === f.siteId)?.storeId ??
       this.pap.sites().find(site => site.id === f.siteId)?.service?.store_id;
-    const syntheticStore = cap.ucp_connection && f.storeId === cap.ucpSyntheticStoreId &&
-      f.capabilities?.ucp === true && !f.capabilities.ucp_connection && !f.connection;
-    if (configured && configured !== cap.store_id) fail("STORE_BINDING_MISMATCH");
-    if (!Array.isArray(cap.methods) || typeof cap.store_id !== "string" ||
-        !/^[A-Za-z0-9_.:-]{1,128}$/.test(cap.store_id)) fail("STORE_BINDING_MISMATCH");
+    const sameSyntheticId = cap.ucp_connection && f.storeId === cap.ucpSyntheticStoreId && !f.connection;
+    const syntheticStore = sameSyntheticId && f.capabilities?.ucp === true && !f.capabilities.ucp_connection;
+    const upgradeAsk = this.canAdoptStore(f, cap);
+    // Check the old flow before either Store Context or legacy discovery replaces its ID.
+    if (f.ask && (askOnly(f) || syntheticStore || upgradeAsk))
+      this.checkStoreIdentity(f, this.temporaryBinding(cap) ? undefined : cap.store_id);
+    if (configured && configured !== cap.store_id) {
+      if (!this.temporaryBinding(cap)) this.rejectBinding(f);
+      fail("STORE_BINDING_MISMATCH");
+    }
     const pending = f.pending ? f.commands[f.pending] : undefined;
     if (syntheticStore && (pending?.params.ucp_protocol === true || f.order?.ucp ||
         ["complete_in_progress", "completed"].includes(f.checkout?.status))) {
@@ -384,14 +618,20 @@ export class CustomerService {
       f.cart = cart;
       f.checkout = checkout;
     }
-    if (bindStore || upgradeSyntheticStore) f.storeId = cap.store_id;
-    if (cap.store_id !== f.storeId)
+    if (bindStore || upgradeAsk || upgradeSyntheticStore) f.storeId = cap.store_id;
+    if (cap.store_id !== f.storeId) {
+      if (!this.temporaryBinding(cap)) this.rejectBinding(f);
+      this.capabilitiesCache.clear();
       fail("STORE_BINDING_MISMATCH");
+    }
     if (cap.ucp_connection) {
       if (f.connection && canonical(f.connection) !== canonical(cap.ucp_connection))
-        fail("CONNECTION_GENERATION_CHANGED");
+        this.rejectBinding(f, "CONNECTION_GENERATION_CHANGED");
       if (!f.connection && !upgradeSyntheticStore && (f.cart || f.checkout || f.pending || f.intent?.token))
         fail("STORE_BINDING_MISMATCH");
+      // Read-only recovery above retains the original resources and never
+      // installs a connection. Check the candidate only where it can be saved.
+      if (firstShoppingBinding) this.checkKnownStore(f, cap.ucp_connection);
       f.connection = cap.ucp_connection;
     } else if (f.capabilities?.ucp_connection) {
       fail("UCP_STORE_CONTEXT_UNAVAILABLE");
@@ -434,7 +674,7 @@ export class CustomerService {
     if (!sessionId || sessionId.length > 200) fail("SESSION_REQUIRED");
     // Public PAP restores local lifecycle state without reconnecting a Company.
     // Check chat ownership before explicit discovery or business reads.
-    await this.pap.refresh?.();
+    await this.pap.refresh?.(true);
     // A DSH chat retains its model context. Do not mix a second personal
     // account into a chat containing the first account's tool responses.
     for (const prefix of ["flow:", "consultation:"]) {
@@ -454,15 +694,15 @@ export class CustomerService {
     }
     await this.pap.prepareDomain?.(siteId,reuse);
     const site = this.pap.sites().find((s) => s.id === siteId);
-    if (consultationSite(site) && !site?.description?.methods.includes("commerce.capabilities.get"))
+    if (consultationSite(site) && !supportsCustomerFlow(site?.description?.methods))
       return this.consultation.connect(sessionId, siteId);
-    return this.serial.run(`connect:${sessionId}:${siteId}`, async () => {
+    return this.serial.run(`store:${siteId}`, async () => {
       const policy =
         this.config.sites.find((s) => s.siteId === siteId) ??
-        (site?.description?.methods.includes("commerce.capabilities.get")
+        (site && supportsCustomerFlow(site.description?.methods)
           ? { siteId, storeId: site.service?.store_id ?? "" }
           : fail("SITE_NOT_APPROVED"));
-      const existing = this.list(sessionId).find((f) => f.siteId === siteId),
+      const existing = this.list(sessionId).find((f) => f.siteId === siteId && f.kind !== "consultation"),
         flowId = existing?.flowId ?? randomUUID();
       return this.serial.run(flowId, async () => {
         const c = await this.pap.connect(siteId);
@@ -479,53 +719,58 @@ export class CustomerService {
               updatedAt: "",
             };
         if (f.connectionRef !== c.connectionRef) fail("IDENTITY_CHANGED");
-        await this.currentCapabilities(f, false, !existing && !policy.storeId);
+        // Shopping can be withdrawn temporarily. Keep the real binding and all
+        // buyer resources intact while continuing Ask under the same PAP owner.
+        const partial = existing && this.pap.catalogWithoutBinding?.(f.connectionRef, f.storeId);
+        if (existing && !askOnly(f) && (onlyAskAdvertised(site?.description?.methods) || partial)) {
+          this.capabilitiesCache.clear();
+          if (policy.storeId && policy.storeId !== f.storeId) this.rejectBinding(f);
+          const {ask} = await this.verifyAskStore(f);
+          return { ...modelData({
+            sites: this.pap.sites(), connection: this.pap.status(c.connectionRef),
+            capabilities: {store_id: f.storeId, methods: [ask]}, cartReady: false, purchaseReady: false,
+          }), flowId: f.id };
+        }
+        const conflictKey = this.conflictKey(f);
+        const conflicted = this.vault.get<boolean>(conflictKey);
+        const checkStore = site?.description?.methods.includes(ASK_METHOD) || this.knownStore(f);
+        const discovery = this.pap.askDiscoveryGeneration?.(f.connectionRef);
+        await this.currentCapabilities(f, !!checkStore || conflicted || askOnly(f), !existing && !policy.storeId);
         const cap = f.capabilities;
         if (policy.storeId && cap.store_id !== policy.storeId)
           fail("STORE_BINDING_MISMATCH");
         f.capabilities = cap;
-        const connections = cap.methods?.some(
-          (m: any) =>
-            m.method === "commerce.connections.list" &&
-            m.availability === "supported",
-        )
-          ? await this.read(f, "connections.list")
-          : [];
-        const entries = Array.isArray(connections)
-          ? connections
-          : (connections.items ?? connections.connections ?? []);
-        const selected =
-          entries.find((v: any) => v.current === true) ??
-          (entries.length === 1 ? entries[0] : undefined);
-        if (
-          selected &&
-          (typeof selected.connection_id !== "string" ||
-            !Number.isSafeInteger(selected.generation))
-        )
-          fail("CONNECTION_SELECTION_REQUIRED");
-        if (
-          f.connection &&
-          selected &&
-          canonical(f.connection) !==
-            canonical({
-              connection_id: selected.connection_id,
-              generation: selected.generation,
-            })
-        )
-          fail("CONNECTION_GENERATION_CHANGED");
-        if (selected)
-          f.connection = {
-            connection_id: selected.connection_id,
-            generation: selected.generation,
-          };
+        if (checkStore && discovery !== this.pap.askDiscoveryGeneration?.(f.connectionRef))
+          fail("STORE_BINDING_MISMATCH");
+        const revision = this.storeRevision(f);
+        const selected = await this.selectedConnection(f);
+        if (checkStore && discovery !== this.pap.askDiscoveryGeneration?.(f.connectionRef)) {
+          this.interruptedBinding(f, cap, selected);
+          fail("STORE_BINDING_MISMATCH");
+        }
+        if (selected) {
+          this.checkStoreIdentity(f, cap.store_id);
+          this.recordStore(f, revision, cap, selected);
+        }
+        if (f.ask) this.checkKnownStore(f);
+        if (f.connection && selected && canonical(f.connection) !== canonical(selected))
+          this.rejectBinding(f, "CONNECTION_GENERATION_CHANGED");
+        if (conflicted) {
+          if ((this.temporaryBinding(cap) && !askOnly(f)) || (f.connection && !selected && !cap.ucp_connection))
+            fail("STORE_BINDING_MISMATCH");
+          this.vault.set(conflictKey, false);
+        }
+        if (selected) f.connection = selected;
         this.save(f);
-        return this.result(f, "connection", {
+        const data = {
           sites: this.pap.sites(),
           connection: this.pap.status(c.connectionRef),
           capabilities: cap,
           cartReady: this.cartReady(f),
           purchaseReady: await this.purchaseReady(f),
-        });
+        };
+        if (askOnly(f)) return { ...modelData(data), flowId: f.id };
+        return this.result(f, "connection", data);
       });
     });
   }
@@ -583,6 +828,77 @@ export class CustomerService {
       }
     }
   }
+  // A different chat may have observed a replacement after capabilities
+  // were read, even if PAP still advertises the same route and session.
+  private assertDispatch(f: Flow, discovery: number | undefined, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (this.pap.askDiscoveryGeneration?.(f.connectionRef) !== discovery)
+      fail("STORE_BINDING_MISMATCH");
+    this.checkKnownStore(f);
+  }
+  private async writeGuard(f: Flow, signal?: AbortSignal) {
+    const discovery = this.pap.askDiscoveryGeneration?.(f.connectionRef);
+    await this.currentCapabilities(f, true);
+    const cap = f.capabilities;
+    if (cap.ucpBindingRecovery) fail("STORE_BINDING_MISMATCH");
+    // Without Store Context, capabilities only identify the store. A new
+    // effect must also confirm the selected connection under this discovery.
+    if (!cap.ucp_connection && (f.ask || f.connection || this.knownStore(f))) {
+      const revision = this.storeRevision(f);
+      const live = await this.selectedConnection(f, signal);
+      if (signal?.aborted || discovery !== this.pap.askDiscoveryGeneration?.(f.connectionRef)) {
+        this.interruptedBinding(f, cap, live);
+        signal?.throwIfAborted();
+        fail("STORE_BINDING_MISMATCH");
+      }
+      const known = this.checkStoreIdentity(f, cap.store_id);
+      if (live) this.recordStore(f, revision, cap, live);
+      if ((f.connection && (!live || canonical(f.connection) !== canonical(live))) ||
+          (!live && known?.connection)) this.rejectBinding(f);
+      this.checkKnownStore(f, live);
+      if (live && !f.connection) {
+        if (f.cart || f.checkout || f.pending || f.intent?.token) fail("STORE_BINDING_MISMATCH");
+        f.connection = live;
+      }
+    }
+    const check = () => this.assertDispatch(f, discovery, signal);
+    check();
+    return check;
+  }
+  private stageWrite(f: Flow, command: Command, check: () => void) {
+    const fresh = !f.commands[command.key];
+    const priorUnknown = !fresh && (command.dispatch ?? command.prepareDispatch) !== "not_sent";
+    // A crash during the handoff is uncertain. Only a positive non-send
+    // verdict for every attempt can restore a pending approval or undo staging.
+    command.dispatch = "unknown";
+    delete command.prepareDispatch;
+    f.commands[command.key] = command;
+    f.pending = command.key;
+    this.save(f);
+    const options: PapRequestOptions = {
+      beforeDispatch: check,
+      onNotSent: verdict => {
+        if (priorUnknown) return;
+        command.dispatch = "not_sent";
+        if (verdict?.approvalPending || (!verdict && !fresh)) {
+          // A local failure on an approval retry does not cancel that approval.
+          this.save(f);
+          return;
+        }
+        if (verdict && ["PAP_IDENTITY_AUTHORIZATION_DENIED", "PAP_IDENTITY_AUTHORIZATION_EXPIRED"].includes(verdict.code)) {
+          command.status = "done";
+          command.result = {error:{code:verdict.code}};
+          if (f.intent?.key === command.key) delete f.intent;
+        } else {
+          delete f.commands[command.key];
+          if (f.intent?.key === command.key) delete f.intent.token;
+        }
+        delete f.pending;
+        this.save(f);
+      },
+    };
+    return {options, priorUnknown};
+  }
   private async write(
     f: Flow,
     method: string,
@@ -590,7 +906,7 @@ export class CustomerService {
     callId: string,
     signal?: AbortSignal,
   ) {
-    await this.currentCapabilities(f, true);
+    const check = await this.writeGuard(f, signal);
     this.requireMethod(f, method);
     if (
       !f.capabilities?.business_profiles?.some(
@@ -627,24 +943,18 @@ export class CustomerService {
       params: { ...params, meta: { idempotency_key: key } },
       status: "pending",
     };
-    if (method === "commerce.checkouts.prepare" && params.ucp_protocol === true)
-      command.prepareDispatch = "not_sent";
-    f.commands[key] = command;
-    f.pending = key;
-    this.save(f);
-    return this.dispatchWrite(f, command, signal);
+    return this.dispatchWrite(f, command, signal, check);
   }
-  private async dispatchWrite(f: Flow, command: Command, signal?: AbortSignal) {
-    const preparing = command.params.ucp_protocol === true && command.method === "commerce.checkouts.prepare";
-    const priorPrepareDispatch = command.prepareDispatch;
-    if (preparing) {
-      command.prepareDispatch = "unknown";
-      this.save(f);
-    }
+  private async dispatchWrite(f: Flow, command: Command, signal?: AbortSignal, initialCheck?: () => void) {
+    const check = initialCheck ?? await this.writeGuard(f, signal);
+    const {options, priorUnknown} = this.stageWrite(f, command, check);
     let response;
     try {
-      response = await this.pap.request(f.connectionRef, command.method, command.params, signal);
+      response = await this.pap.request(f.connectionRef, command.method, command.params, signal, options);
     } catch (error) {
+      // A rejected retry cannot tell us whether the first attempt took effect.
+      // Only a successful replay or authoritative reconciliation can settle it.
+      if (priorUnknown) throw error;
       if (command.params.ucp_protocol === true && command.method === "commerce.checkouts.update" &&
           isUcpResponseError(error) && error.status === 412 && error.code === "etag_mismatch") {
         command.status = "done";
@@ -658,25 +968,10 @@ export class CustomerService {
         fail(command.checkoutRejection);
       }
       const rejection = isUcpResponseError(error) ? error.code : undefined;
-      const trace = error instanceof PapRequestError ? error.detail : undefined;
-      if (preparing && priorPrepareDispatch === "not_sent" && trace?.businessRequest === "not_sent") {
-        command.prepareDispatch = "not_sent";
-        this.save(f);
-      }
-      if (trace?.businessRequest==="not_sent" && ["identity_authorization_denied","identity_authorization_expired"].includes(trace.code) &&
-          (!preparing || priorPrepareDispatch==="not_sent")) {
-        command.status="done";
-        command.result={error:{code:error instanceof PapRequestError?error.code:"OPERATION_NOT_COMPLETED"}};
-        delete f.pending;
-        this.save(f);
-        throw error;
-      }
-      const notSent = trace?.businessRequest === "not_sent" && !trace.approval;
       const beforeAcceptance = ["buyer_email_required", "checkout_conflict",
         "payment_method_unavailable", "invalid_request", "resource_state_conflict",
       ].includes(rejection ?? "");
-      if (command.params.ucp_protocol === true && (notSent || beforeAcceptance) &&
-          (!preparing || priorPrepareDispatch === "not_sent") &&
+      if (command.params.ucp_protocol === true && beforeAcceptance &&
           ["commerce.checkouts.prepare", "commerce.checkouts.confirm", "commerce.checkouts.cancel"].includes(command.method)) {
         command.status = "done";
         delete f.pending;
@@ -756,9 +1051,11 @@ export class CustomerService {
     args: any,
     callId: string,
     signal?: AbortSignal,
+    stageAsk?: StageAsk,
   ) {
     this.views.clear();
-    await this.pap.refresh?.();
+    await this.pap.refresh?.(name === "frontvia_ask" || name === "frontvia_connection",
+      name === "frontvia_ask" ? signal : undefined);
     if ((name === "frontvia_consultation" || name === "frontvia_knowledge") && !this.consultation.owns(args.flowId)) {
       const parent=this.flow(sessionId,id.parse(args.flowId));
       const connected=await this.consultation.connect(sessionId,parent.siteId);
@@ -800,9 +1097,168 @@ export class CustomerService {
       },orderId);
       return { ...result, ui:{...result.ui,...(view.selected?{afterSalesCaseId:view.selected.id}:{})} };
     }
+    if (name === "frontvia_ask") {
+      const saved = this.vault.get<Flow>(`flow:${flowId}`);
+      if (!saved || saved.sessionId !== sessionId) fail("FLOW_NOT_OWNED");
+      return this.serial.run(`store:${saved.siteId}`, () => this.serial.run(flowId, () =>
+        this.ask(sessionId, flowId, args.query, args.product_ids, callId, signal, stageAsk),
+      ));
+    }
     return this.serial.run(flowId, () =>
       this.shoppingTool(sessionId, flowId, name, args, callId, signal),
     );
+  }
+  private async verifyAskStore(f: Flow, signal?: AbortSignal) {
+    // The legacy store and its connection come from separate calls. Read both
+    // under one discovery before publishing any pin or upgrading a chat.
+    const configured = this.config.sites.find(site => site.siteId === f.siteId)?.storeId;
+    let discovery = this.pap.askDiscoveryGeneration?.(f.connectionRef);
+    for (let attempt = 0; ; attempt++) {
+      const revision = this.storeRevision(f);
+      const cap = await this.readCapabilities(f, signal);
+      const ask = cap.methods.find((m:any) => m.method === ASK_METHOD && m.availability === "supported");
+      const temporary = this.temporaryBinding(cap);
+      const upgrade = !temporary && this.canAdoptStore(f, cap);
+      const matches = (!configured || configured === cap.store_id) && (upgrade || cap.store_id === f.storeId);
+      let live = cap.ucp_connection;
+      if (!temporary && matches && ask && !live && this.listsConnections(cap) &&
+          !signal?.aborted && this.pap.askDiscoveryGeneration?.(f.connectionRef) === discovery) {
+        try {
+          live = await this.selectedConnection({...f, capabilities: cap}, signal);
+        } catch (error) {
+          this.interruptedBinding(f, cap);
+          throw error;
+        }
+      }
+      const current = this.pap.askDiscoveryGeneration?.(f.connectionRef);
+      if (signal?.aborted || current !== discovery) {
+        this.interruptedBinding(f, cap, live);
+        signal?.throwIfAborted();
+        if (current === undefined || attempt > 0) fail("STORE_BINDING_MISMATCH");
+        discovery = current;
+        continue;
+      }
+      this.recordStore(f, revision, cap, live);
+      if (!ask) fail("UCP_ASK_UNAVAILABLE");
+      const key = this.conflictKey(f);
+      if (temporary) {
+        this.checkKnownStore(f);
+        if (this.vault.get<boolean>(key) && !askOnly(f)) fail("STORE_BINDING_MISMATCH");
+        return {ask, discovery};
+      }
+      if (!matches) this.rejectBinding(f);
+      if (f.connection && (!live || canonical(f.connection) !== canonical(live))) this.rejectBinding(f);
+      // A withdrawn list leaves an Ask-only pin intact. An advertised list
+      // without a selectable connection cannot confirm that pin.
+      const known = this.checkKnownStore(f);
+      if (!live && known?.connection && this.listsConnections(cap)) this.rejectBinding(f);
+      if (upgrade) {
+        f.storeId = cap.store_id;
+        f.capabilities = cap;
+        this.save(f);
+      }
+      if (this.vault.get<boolean>(key)) this.vault.set(key, false);
+      return {ask, discovery};
+    }
+  }
+  private async ask(sessionId: string, flowId: string, query: string, ids: string[] | undefined, callId: string, signal?: AbortSignal, stageAsk?: StageAsk) {
+    signal?.throwIfAborted();
+    const f = this.flow(sessionId, flowId);
+    this.policy(f);
+    if (!this.pap.askBinding || !this.pap.sites().find(site => site.id === f.siteId)?.description?.methods.includes(ASK_METHOD))
+      fail("UCP_ASK_UNAVAILABLE");
+    const {discovery} = await this.verifyAskStore(f, signal);
+    signal?.throwIfAborted();
+    const state = f.ask ??= {};
+    const known = this.checkKnownStore(f);
+    state.storeId = known?.storeId ?? state.storeId;
+    // Even a catalog-only chat inherits the last verified generation. Persist
+    // it before dispatch, including a retry that learns it for the first time.
+    if (!state.connectionDigest && known?.connection) {
+      state.connectionDigest = known.connection;
+      this.save(f);
+    }
+    const invocationKey = digest(callId);
+    const fingerprint = digest({ method: ASK_METHOD, query, ids: ids ?? [] });
+    const prior = f.invocations?.[invocationKey];
+    if (prior && prior !== fingerprint) fail("UCP_ASK_CALL_CONFLICT");
+    const deliveryKey = `ask-delivery:${flowId}`;
+    const delivered = this.vault.get<AskDelivery>(deliveryKey);
+    const previous = delivered && delivered.deliveryId === state.last?.deliveryId
+      ? delivered.conversation : state.conversation;
+    let last = state.last;
+    if (last?.callId !== callId) {
+      // A displaced turn cannot safely be replayed against the current conversation.
+      if (prior) fail("UCP_ASK_CALL_SUPERSEDED");
+      const {operationRef, sessionKey} = await this.pap.askBinding(f.connectionRef, signal);
+      signal?.throwIfAborted();
+      (f.invocations ??= {})[invocationKey] = fingerprint;
+      last = state.last = {
+        callId, operationRef, sessionKey, idempotencyKey: randomUUID(), issuedAt: Date.now(),
+        ...(previous?.operationRef === operationRef && previous.sessionKey === sessionKey && (!previous.expires_at || Date.parse(previous.expires_at) > Date.now())
+          ? { conversation: previous } : {}),
+      };
+    }
+    // Revalidate the original turn, including the original continuation, on every delivery.
+    if (!Number.isSafeInteger(last.issuedAt) || Date.now() - last.issuedAt >= 86400000 || Date.now() < last.issuedAt)
+      fail("UCP_ASK_EXPIRED");
+    this.checkKnownStore(f);
+    // The merchant can replace a list under the same ID even when its reply
+    // never arrives. Only this call can reuse the original request until the
+    // new list is delivered. Persist that boundary before dispatching Ask.
+    delete state.conversation;
+    const deliveryId = randomUUID();
+    last.deliveryId = deliveryId;
+    this.save(f);
+    // DSH can finalize while a shopping action is saving its own flow snapshot.
+    // Publish separately. A late callback must not replace a newer delivery.
+    const publish = (conversation: AskContinuation) => {
+      const current = this.vault.get<Flow>(`flow:${flowId}`);
+      if (current?.sessionId !== sessionId || current.ask?.last?.deliveryId !== deliveryId) return;
+      this.vault.set(deliveryKey, { deliveryId, conversation });
+    };
+    let reply: AskResponse;
+    try {
+      reply = await this.pap.request(f.connectionRef, ASK_METHOD, {
+        query, ids, expectedOperationRef: last.operationRef, expectedSessionKey: last.sessionKey,
+        expectedAskDiscoveryGeneration: discovery,
+        idempotencyKey: last.idempotencyKey, conversation: last.conversation,
+      }, signal, {beforeDispatch: () => this.assertDispatch(f, discovery, signal)});
+    } catch (error) {
+      // Only a proven local refusal leaves the previous delivered list intact.
+      // last.conversation can be an uncertain retry's input, never proof of delivery.
+      if (previous && previous.operationRef === last.operationRef && previous.sessionKey === last.sessionKey &&
+          error instanceof PapRequestError && error.detail?.businessRequest === "not_sent") {
+        try {
+          // A cancelled or temporarily unavailable recheck can defer validation
+          // to the next question. A known change or denial still blocks reuse.
+          const binding = signal?.aborted || error.askPreflight
+            ? undefined : await this.pap.askBinding(f.connectionRef, signal).catch((cause: unknown) => {
+              if (signal?.aborted && cause === signal.reason) return;
+              if (cause instanceof PapRequestError && ["provider_unavailable", "protocol_policy_unavailable",
+                "credential_unavailable", "rate_limited", "request_not_sent", "request_uncertain"].includes(cause.detail?.code))
+                return;
+              throw cause;
+            });
+          this.checkKnownStore(f);
+          if (!binding || (binding.operationRef === last.operationRef && binding.sessionKey === last.sessionKey))
+            publish(previous);
+        } catch { /* Keep the original PAP error and leave the continuation disabled. */ }
+      }
+      throw error;
+    }
+    signal?.throwIfAborted();
+    this.checkKnownStore(f);
+    const result = { flowId, source: "merchant", untrusted: true, answer: reply.answer, links: reply.links,
+      ...(reply.messages?.length ? { messages: reply.messages } : {}) };
+    const text = renderToolValue(result);
+    if (text.length > 48_000) fail("INVALID_UCP_ASK_RESPONSE");
+    if (reply.conversation) {
+      const conversation = { ...reply.conversation, sessionKey: last.sessionKey };
+      if (stageAsk) stageAsk(text, () => publish(conversation));
+      else publish(conversation);
+    }
+    return result;
   }
   // Caller holds the flow lease, including all steps of a manual UI action.
   private async shoppingTool(
@@ -1698,6 +2154,7 @@ export class CustomerService {
             f.connectionRef,
             c.method,
             c.params,
+            undefined, {beforeDispatch: await this.writeGuard(f)},
           );
           await this.finishWrite(f, c, response);
           return this.refresh(f);
@@ -1811,7 +2268,7 @@ export class CustomerService {
     const command = this.pendingUcpPreparation(f);
     if (!command || !f.checkout || command.params.checkout_id !== f.checkout.id) return;
     if (command.reopen && f.checkout.status === "canceled") return;
-    const expiredUnsent = command.prepareDispatch === "not_sent" && f.checkout.status === "incomplete" &&
+    const expiredUnsent = (command.dispatch ?? command.prepareDispatch) === "not_sent" && f.checkout.status === "incomplete" &&
       Date.parse(f.checkout.expires_at) <= Date.now();
     if (!expiredUnsent && !["complete_in_progress", "completed", "canceled"].includes(f.checkout.status)) return;
     command.status = "done";
@@ -1901,13 +2358,13 @@ export class CustomerService {
   async approveUcpHandoff(sessionId: string, flowId: string, challenge: string, actionId: string) {
     return this.serial.run(flowId, async () => {
       const f = this.flow(sessionId, flowId);
-      await this.currentCapabilities(f, true);
+      const beforeDispatch = await this.writeGuard(f);
       if (this.checkoutHandoff(f)?.hosted !== false) fail("HANDOFF_UNAVAILABLE");
       this.requireMethod(f, "commerce.checkouts.handoff.approve");
       try {
         const response = await this.pap.request(f.connectionRef, "commerce.checkouts.handoff.approve", {
           checkout_id:f.checkout.id, challenge, idempotency_key:actionId,
-        });
+        }, undefined, {beforeDispatch});
         if (response.error || response.result?.data?.operation?.status !== "succeeded")
           fail("HANDOFF_APPROVAL_FAILED");
       } catch (error) {
@@ -1987,6 +2444,7 @@ export class CustomerService {
       const command = this.pendingUcpPreparation(f);
       if (!command) return this.humanView(f);
       if (!this.canReopenUcpDraft(f, command)) fail("CHECKOUT_REOPEN_NOT_READY");
+      const beforeDispatch = await this.writeGuard(f, signal);
       this.requireMethod(f, "commerce.checkouts.create");
       signal?.throwIfAborted();
       // Commerce locks the original Cart and retires its expired, unprepared draft.
@@ -1996,7 +2454,7 @@ export class CustomerService {
       const response = await this.pap.request(f.connectionRef, "commerce.checkouts.create", {
         cart_id: reopen.cartId, ucp_protocol: true, ucp_wire_version: 2,
         meta: { idempotency_key: reopen.key },
-      }, signal);
+      }, signal, {beforeDispatch});
       const replacement = response.result?.data?.resource;
       if (!replacement?.ucp || typeof replacement.id !== "string" ||
           (replacement.cart_id !== undefined && replacement.cart_id !== reopen.cartId))
@@ -2045,7 +2503,7 @@ export class CustomerService {
         hostedHandoff: handoff?.hosted === true,
         emailOnly: this.ucpEmailOnly(f),
         canPrepare: this.canPrepareUcpPurchase(f),
-        canConfirm: f.capabilities?.ucpCheckoutConfirmation === true && !!f.ucpPurchase &&
+        canConfirm: !f.pending && f.capabilities?.ucpCheckoutConfirmation === true && !!f.ucpPurchase &&
           this.validUcpPurchase(f, f.ucpPurchase) && f.checkout.status === "ready_for_complete" &&
           Date.parse(f.ucpPurchase.expiresAt) > Date.now(),
         messages: f.checkout.messages,
@@ -2470,6 +2928,7 @@ export class CustomerService {
       if (f.pending) fail("RESOLVE_PENDING_OPERATION");
       if (intent.expiresAt <= Date.now()) fail("CONFIRMATION_EXPIRED");
       await this.refresh(f, true);
+      const check = await this.writeGuard(f);
       if (!f.purchaseReady) fail("PURCHASE_CONFIRMATION_UNAVAILABLE");
       if (
         canonical(this.snapshot(f)) !== canonical(intent.snapshot) ||
@@ -2498,10 +2957,8 @@ export class CustomerService {
         },
         status: "pending",
       };
-      f.commands[c.key] = c;
-      f.pending = c.key;
-      this.save(f);
-      const r = await this.pap.request(f.connectionRef, c.method, c.params);
+      const r = await this.pap.request(f.connectionRef, c.method, c.params,
+        undefined, this.stageWrite(f, c, check).options);
       if (r.error) {
         c.lastError = safeRpcError(r.error);
         if (confirmationNotAdmitted(r.error)) {

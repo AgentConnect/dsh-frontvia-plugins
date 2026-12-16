@@ -24,7 +24,7 @@ export type Merchant = {
 };
 export type ServiceSelection = { merchantKey?: string; flowId?: string };
 export const flowKind = (flow: ServiceFlow) =>
-  flow.kind === "consultation" ? "consultation" : "shopping";
+  flow.kind === "consultation" || flow.kind === "ask" ? flow.kind : "shopping";
 
 export function merchantCommerceSite(merchant: Merchant) {
   return (
@@ -74,11 +74,12 @@ export function serviceMerchants(
 ): Merchant[] {
   const groups = new Map<string, Merchant>();
   const keys = new Map<string, string>();
+  const chatOnly = new Set<string>();
   for (const site of sites) {
     if (
       !site.service?.store_id &&
       !site.description?.methods?.some((m) =>
-        /^(commerce|consultation|knowledge)\./.test(m),
+        m === "ucp.ask" || /^(commerce|consultation|knowledge)\./.test(m),
       ) &&
       !flows.some((f) => f.siteId === site.id)
     )
@@ -88,6 +89,8 @@ export function serviceMerchants(
         ? JSON.stringify([site.issuer, site.service.store_id])
         : JSON.stringify([site.id]);
     keys.set(site.id, key);
+    const methods = site.description?.methods;
+    if (methods?.includes("ucp.ask") && !methods.includes("commerce.capabilities.get")) chatOnly.add(site.id);
     let group = groups.get(key);
     if (!group) {
       group = {
@@ -103,6 +106,10 @@ export function serviceMerchants(
     group.sites.push(site);
   }
   for (const flow of flows) {
+    // Ask transcripts live in chat. Only records with a service detail view belong here.
+    if (flowKind(flow) === "ask") continue;
+    // A saved cart cannot restore a shopping entry the site has withdrawn.
+    if (chatOnly.has(flow.siteId) && flowKind(flow) === "shopping") continue;
     const key = keys.get(flow.siteId);
     if (key !== undefined) groups.get(key)?.flows.push(flow);
   }

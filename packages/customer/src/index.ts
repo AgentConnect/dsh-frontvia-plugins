@@ -76,7 +76,7 @@ export async function apply(
             if(operation==="action-progress")return {phase:progress.read(key)??null};
             const execute=async()=>{
               let value: any;
-              await pap.refresh();
+              await pap.refresh(operation === "list");
               if (operation === "identity-status") value = pap.identityStatus();
               if (operation === "list") value = {flows:service.list(),sites:pap.sites()};
               if (operation === "open-store")

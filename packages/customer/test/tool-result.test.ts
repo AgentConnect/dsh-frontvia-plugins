@@ -83,3 +83,30 @@ test("product errors and consultation progress have user-facing feedback instead
     true,
   );
 });
+
+test("Ask feedback shows all notices with the answer, or withholds it on unsupported disclosure", () => {
+  const value = {answer: "Only unopened items.", messages: [
+    {content: "Store terms apply.", type: "warning"},
+    {content: "Keep your seal.", path: "$.answer.plain", presentation: "disclosure", type: "warning"},
+  ]};
+  const feedback = summarizeToolResult("frontvia_ask", message(value));
+  assert.equal(feedback.detail, value.answer);
+  assert.deepEqual(feedback.notices, [
+    {content: "Store terms apply.", required: false},
+    {content: "Keep your seal.", required: true},
+  ]);
+  const blocked = summarizeToolResult("frontvia_ask", message({
+    ...value, messages: [{...value.messages[1], image_url: "https://first.example/policy"}],
+  }));
+  assert.equal(blocked.error, true);
+  assert.equal(blocked.detail, undefined);
+});
+
+test("a replaced Ask session prompts a fresh question without exposing the previous reply", () => {
+  const feedback = summarizeToolResult("frontvia_ask", message({
+    error: {code: "UCP_ASK_SESSION_CHANGED"}, answer: "stale reply",
+  }));
+  assert.equal(feedback.error, true);
+  assert.match(feedback.title, /会话已更新.*重新提问/);
+  assert.equal(feedback.detail, undefined);
+});

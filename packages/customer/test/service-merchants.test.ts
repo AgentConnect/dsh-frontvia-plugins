@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   serviceMerchants,
+  flowKind,
   resolveServiceSelection,
   readServiceSelection,
   saveServiceSelection,
@@ -218,4 +219,40 @@ test("removing the selected merchant falls back to a current merchant without de
       ?.flows[0].flowId,
     "a-cart",
   );
+});
+
+test("Ask-only merchants remain visible for chat without a shopping entry or cart history", () => {
+  const ask = { id: "ask", description: {methods: ["ucp.ask"]} };
+  const chat = flow("ask-chat", "ask", "ask");
+  for (const history of [[], [chat]]) {
+    const merchants = serviceMerchants([ask], history);
+    assert.equal(merchants.length, 1);
+    assert.equal(merchantCommerceSite(merchants[0]), undefined);
+  }
+  assert.equal(flowKind(chat), "ask");
+  const mixed = {...ask, description:{methods:["ucp.ask","commerce.capabilities.get"]}};
+  assert.equal(merchantCommerceSite(serviceMerchants([mixed], [chat])[0])?.id, "ask");
+});
+
+test("current Ask-only discovery overrides historical shopping without changing stored history", () => {
+  const cart = flow("old-cart", "shop");
+  const current = {id:"shop", description:{methods:["ucp.ask"]}};
+  const merchants = serviceMerchants([current], [cart]);
+  assert.equal(merchantCommerceSite(merchants[0]), undefined);
+  const selected = resolveServiceSelection(merchants, {flowId:cart.flowId}).flow;
+  assert.ok(!selected || flowKind(selected) !== "shopping");
+  assert.equal(cart.kind, "shopping");
+});
+
+test("service history only selects records that open a detail view", () => {
+  const site = {id:"shop", description:{methods:["ucp.ask","commerce.capabilities.get"]}};
+  const chats = [flow("ask-1","shop","ask"), flow("ask-2","shop","ask")];
+  const cart = flow("cart","shop");
+  const support = flow("support","shop","consultation");
+  const merchants = serviceMerchants([site], [...chats,cart,support]);
+  assert.deepEqual(merchants[0].flows.map(f=>f.flowId).sort(), ["cart","support"]);
+  assert.equal(resolveServiceSelection(merchants, {flowId:"ask-1"}).flow?.flowId, "cart");
+  const only = serviceMerchants([{...site,description:{methods:["ucp.ask"]}}], chats);
+  assert.equal(only.length, 1);
+  assert.deepEqual(only[0].flows, []);
 });

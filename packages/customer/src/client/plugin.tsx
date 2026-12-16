@@ -1520,6 +1520,7 @@ export function apply(ctx: any) {
       "frontvia_cart",
       "frontvia_checkout",
       "frontvia_orders",
+      "frontvia_ask",
       "frontvia_consultation",
       "frontvia_knowledge",
     ])

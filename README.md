@@ -64,6 +64,37 @@ pnpm build
 
 完整退出并重开 DSH 后，在「设置 → 协议管理」核对读取策略及“写入：每次确认”。首次提供店铺域名才建立具体连接；完整重启后可在原对话再次连接同一域名，公共 PAP 会先恢复本地状态，Customer 再核对聊天所属身份。同一身份保留原流程；更换身份须新建聊天。主动断开的连接须由用户在「设置 → PAP 连接」重新连接。设置中的 `Host 尚未开启全局域名接入` 说明缺少本段配置。
 
+## 本地试用 UCP Ask
+
+Ask 提供公开商品和政策问答。当前 npm 锁定的 PAP `0.2.3` 继续支持原有购物流程。试用 Ask 时使用支持 `ask_business`、`askBinding` 和本地请求字段 `expectedAskDiscoveryGeneration` 的 PAP 源码构建，并在隔离 DSH 测试 Profile 中沿用现有 `businessConsumers` 配置。
+
+```sh
+(cd /absolute/path/to/dsh-pap && npm ci && npm run build)
+export FRONTVIA_PAP_TEST_PACKAGE_ROOT=/absolute/path/to/dsh-pap
+node tests/support/public-pap.mjs
+pnpm check
+```
+
+在测试 Profile 的 PAP `ucpPlatformProfileUrl` 指向的平台 UCP 描述中，为 `2026-08-25` 添加 `ucp.services["dev.ucp.common"]` 的 REST 声明和 `ucp.capabilities["dev.ucp.common.ask"]` 的同版本声明。测试商家的 `/.well-known/ucp` 也须声明这两项，并在 Common REST 中提供同源 `endpoint`。现有购物能力继续使用各自的服务声明。
+
+用 `frontvia_connection` 连接已启用 Ask 的测试店铺，确认返回 `ucp.ask`。接着调用 `frontvia_ask`，传 `action: "ask"`、原 `flowId`、`query` 和可选 `product_ids`。同一聊天和店铺沿用返回的 `flowId` 续问。答复和相关链接来自商家。Ask 记录在原聊天中查看。若店铺绑定不一致，Customer 会停止发送问题。若 PAP 改绑会话，用户需要重新提问，新问题不会携带旧会话。
+
+Customer 只会绑定同一次服务发现中核实的店铺和连接。若验店期间 PAP 重新发现了目标公司，Customer 会重新核对一次。若店铺已更换或发现代次持续变化，本次提问停止。PAP 在发送前也会核对本次验店的发现代次，其他公司的刷新不影响本次提问。该字段只在本地使用，不发给商家。
+
+若收到店铺或连接变更信息后取消提问，或 PAP 最后的状态、权限检查失败，Customer 会按店铺保留冲突记录。取消后不会继续读取。同一商家切换过多家店铺时，即使重启或撤下连接列表，旧会话也要等原店铺和已绑定的连接重新核实后才能继续。浏览商品时首次绑定的购物连接也须与该聊天已核实的 Ask 连接一致。
+
+同一 PAP 连接下的聊天共享验店记录。Customer 在读取前记下本地版本，返回时先比较版本。并行读取的结果一致且没有待核实的冲突时，可以继续使用。若结果相互矛盾，迟到的结果不能覆盖已记录的店铺或连接代次，必须重新验店。Customer 将 Ask 或购物写请求交给 PAP SDK 前还会同步复核绑定。使用旧版 Commerce 店铺信息时，购物写入还会重新查询当前连接。
+
+首次购物写入在本地被拦截或 PAP 明确报告未发送时，Customer 会解除待处理状态。等待用户批准的命令仍保留原请求。只要有一次发送的结果未知，重试时的未发送、授权拒绝或请求被拒都不能消除原有的不确定性。此时仍保留原请求及幂等键，禁止发起新的确认，直到原请求成功恢复或商家状态证实结果。旧记录缺失发送历史时按结果未知处理。原订单仍可通过原有只读流程恢复。
+
+商家可能在同一会话 ID 下更新商品列表。若响应丢失或宿主截断答复，后续新问题不会沿用该列表。重试原调用会保留原幂等键和请求上下文，完整交付答复后即可续问。浏览商品不会覆盖已交付的问答上下文。若 PAP 明确确认这次请求未发出，且店铺和会话绑定仍一致，可继续追问之前完整展示的列表。
+
+若商家返回 `409 resource_state_conflict`，请指定商品名称重新提问。新问题使用新的幂等键，不沿用已变更的商品列表。
+
+为避免 DSH 默认展示策略截掉必要条件，Customer 将完整工具结果限制为 48,000 个 UTF-16 代码单元，包含答复、提示、披露、规范化链接和 JSON 转义。超限时整条答复不展示，后续新问题也不会沿用这次未展示的商品列表。此限制按 DSH 默认的 12,500 token 预算设定。对于通过校验的答复，必需披露单独保存在工具事件中。若宿主使用更低预算截断文本，模型只收到无法完整展示的提示，卡片保留必需披露并隐藏答复片段。
+
+可用 Frontvia Core 的 `ecommerce/modules/commerce/tests/fixtures/buyer-ask-runtime.mts` 启动隔离 HTTPS 测试店铺，再用本仓库的 `node --import tsx tests/e2e/dsh/ucp-ask-local.mts /absolute/path/to/ready.json` 运行跨仓验证。`ready.json` 由测试店铺脚本生成。
+
 ## 迁移状态
 
 公共身份、域名发现、Claude Code/DeepSeek 实际浏览、Core/Medusa 购物与公共一次批准、同域实际咨询的 focused 核心串联已通过。Customer 168 项与公共 PAP 147 项单测通过；这些结果不代表完整浏览器、真实支付渠道或跨平台验收。当前源码和候选配置的旧入口清理已完成；此前 Customer 0.2.0 的发布验证使用公共 PAP 0.2.0 与 Identity 0.1.18，发布不自动切换共享环境或部署服务。当前进度见 Frontvia Core 的 `docs/plan/platform/pap03-shared-identity-domain-discovery-plan.md`。
@@ -102,3 +133,5 @@ node --import tsx scripts/pap10-core-check.mjs --preflight
 旧 `docs/specs/`、`docs/implementation/`、`task_plan.md` 和 `progress.md` 的专用身份／PAP 0.2 内容只供历史追溯，不是当前安装或执行入口。现有身份、密钥、购物记录与结果未知交易不随源码清理删除。
 
 咨询读取失败会区分本机插件未启动、身份／授权、历史卡片和商家读取失败，提供只读重试、插件页或设置步骤，并在折叠技术信息中保留安全错误码。不自动重发购买／付款，不自动将旧手机号记录绑定到新公共身份。
+
+同一调用在 24 小时内重试时会携带原幂等键和原会话回源，断网、撤稿或过期时不会显示缓存答案。只接受明确成功的 UCP 响应。工具结果保留商家的警告和披露，当前客户端只展示文本，不支持的图片披露会阻止展示本次答复。商家文本属于外部数据，不能作为授权交易的指令。
